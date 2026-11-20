@@ -202,6 +202,14 @@ esac
 #   piz  = pi + z.ai, print mode, default model glm-5.2 (override via PI_MODEL)
 #   pizt = forced glm-5-turbo (faster; use for implementation via IMPL_AGENT)
 AGENT="${AGENT:-piz}"
+# Task breakdown on OpenAI GPT-6.2 Astra (TEMPORARY / NOT YET DEFAULT).
+# pioa (CLI-flag-only wrapper in ~/.config/zsh/functions.zsh; nothing is
+# persisted to pi settings, so a bare `pi` never inherits it) is verified
+# mechanically working via the `openai` provider, but the account currently
+# has $0 platform API credits, and the ChatGPT-sub `openai-codex` path rejects
+# these models on this account ("not supported when using Codex with a
+# ChatGPT account"). Flip the default to pioa (or run BREAKDOWN_AGENT=pioa)
+# once platform billing is sorted: https://platform.openai.com/settings/billing
 BREAKDOWN_AGENT="${BREAKDOWN_AGENT:-pizr}"
 # Implementation agent: WRITES CODE - the per-task/subtask PRP-execute step, plus
 # the post-validation Fix step. Defaults to pizt = glm-5-turbo (faster codegen).
@@ -583,13 +591,24 @@ PRP_AGENT_MCP_ARGS=""
 # panes split to the right of the pipeline pane (tmux main-vertical, pipeline
 # pane stays primary); pane title bars are enabled while agent panes exist and
 # restored when the last one closes. If the window already had multiple panes
-# before the run started, layout/border management is skipped (we never stomp a
-# hand-arranged window) — panes still open and close cleanly.
+# before the run started (or before the pipeline pane was moved into it),
+# layout/border management is skipped (we never stomp a hand-arranged window) —
+# panes still open and close cleanly.
+#
+# WINDOW MOVES: the pipeline pane is addressed by its PANE id, never by the
+# window it started in. tmux pane ids are stable across join-pane/move-pane,
+# so if you move the pipeline pane to another window mid-run, every later
+# agent pane opens in the window the pane CURRENTLY occupies, and layout/
+# border management re-bases onto that window — instead of piling panes into
+# the (possibly long-gone) window captured at startup.
 
 PRD_TMUX_PANES_ON=false
-PRD_TMUX_WIN=""
+PRD_TMUX_WIN=""                # window hosting the pipeline pane at init (force-mode target)
+PRD_TMUX_PANE=""               # pipeline pane id ($TMUX_PANE); stable across window moves
+PRD_TMUX_LAST_WIN=""           # window agent panes currently live in (move detection)
 PRD_TMUX_BASE_PANES=0
 PRD_TMUX_BORDER_SAVED=""      # "" = borders never turned on; "unset" = restore by unsetting
+PRD_TMUX_BORDER_WIN=""         # window the saved border state was taken from / applied to
 PRD_TMUX_BORDER_FMT_SET=false  # whether we set pane-border-format (restore/unset)
 PRD_TMUX_MAIN_TITLE_SAVED=""
 PRD_PANE_STATE=""             # file listing currently-open pane ids (shared with subshells)
@@ -940,9 +959,37 @@ PRD_PANE_VIEWER_EOF
 
 prd_pane_enabled() { [[ "$PRD_TMUX_PANES_ON" == "true" ]] }
 
-# One-time setup. Resolves the auto flag, captures the window that hosts the
-# pipeline pane, and installs the viewer. Called immediately below; safe to
-# fail (feature silently stays off).
+# Current window of the pipeline pane. The pane can be MOVED between windows
+# mid-run (join-pane / move-pane, pane managers): pane ids survive moves,
+# window ids do not. Resolving through the pane on every use makes agent panes
+# follow the pipeline pane into whatever window it currently occupies instead
+# of the window captured at startup. Force mode (--tmux-panes without a pane
+# of our own) has nothing to follow and keeps the static init window.
+_prd_win() {
+    if [[ -n "$PRD_TMUX_PANE" ]]; then
+        tmux display-message -p -t "$PRD_TMUX_PANE" '#{window_id}' 2>/dev/null
+    else
+        print -r -- "$PRD_TMUX_WIN"
+    fi
+}
+
+# Re-base onto the pipeline pane's CURRENT window when it has moved: refresh
+# the base pane count the layout/border gate uses so the "never stomp a
+# hand-arranged window" rule applies to the destination window (multi-pane
+# destination → skip layout management; single-pane → manage as if the run
+# started there). No-op when the window hasn't changed.
+_prd_sync_window() {
+    local win
+    win=$(_prd_win)
+    [[ -n "$win" && "$win" != "$PRD_TMUX_LAST_WIN" ]] || return 0
+    PRD_TMUX_BASE_PANES=$(tmux list-panes -t "$win" -F x 2>/dev/null | wc -l)
+    PRD_TMUX_LAST_WIN="$win"
+    return 0
+}
+
+# One-time setup. Resolves the auto flag, captures the pipeline pane and its
+# window, and installs the viewer. Called immediately below; safe to fail
+# (feature silently stays off).
 prd_pane_init() {
     local mode="$PRD_TMUX_PANES"
     case "$mode" in
@@ -963,19 +1010,24 @@ prd_pane_init() {
         [[ -n "$TMUX" ]] || return 1
         PRD_TMUX_WIN=$(tmux display-message -p '#{window_id}' 2>/dev/null)
     else
-        PRD_TMUX_WIN=$(tmux display-message -p -t "$TMUX_PANE" '#{window_id}' 2>/dev/null)
-        PRD_TMUX_MAIN_TITLE_SAVED=$(tmux display-message -p -t "$TMUX_PANE" '#{pane_title}' 2>/dev/null)
+        # Track the pipeline pane by its pane id: pane ids survive window
+        # moves, so everything below keeps following this pane if the user
+        # moves it to another window mid-run.
+        PRD_TMUX_PANE="$TMUX_PANE"
+        PRD_TMUX_WIN=$(tmux display-message -p -t "$PRD_TMUX_PANE" '#{window_id}' 2>/dev/null)
+        PRD_TMUX_MAIN_TITLE_SAVED=$(tmux display-message -p -t "$PRD_TMUX_PANE" '#{pane_title}' 2>/dev/null)
     fi
     [[ -n "$PRD_TMUX_WIN" ]] || { PRD_TMUX_WIN=""; return 1 }
+    PRD_TMUX_LAST_WIN="$PRD_TMUX_WIN"
     PRD_TMUX_BASE_PANES=$(tmux list-panes -t "$PRD_TMUX_WIN" -F x 2>/dev/null | wc -l)
     local d
     d=$(mktemp -d /tmp/prd-panes.XXXXXX 2>/dev/null) || return 1
     PRD_PANE_STATE="$d/panes"
     : > "$PRD_PANE_STATE" || return 1
     prd_pane_viewer_install || return 1
-    if [[ -n "$TMUX_PANE" ]]; then
+    if [[ -n "$PRD_TMUX_PANE" ]]; then
         # Title the pipeline pane (shown in the border once agent panes exist)
-        tmux select-pane -t "$TMUX_PANE" -T "prd pipeline" 2>/dev/null
+        tmux select-pane -t "$PRD_TMUX_PANE" -T "prd pipeline" 2>/dev/null
     fi
     PRD_TMUX_PANES_ON=true
     return 0
@@ -986,52 +1038,70 @@ prd_pane_init() {
 # started (never stomp a hand-arranged layout).
 prd_pane_relayout() {
     prd_pane_enabled || return 0
+    _prd_sync_window
     (( PRD_TMUX_BASE_PANES == 1 )) || return 0
-    local n w active
-    n=$(tmux list-panes -t "$PRD_TMUX_WIN" -F x 2>/dev/null | wc -l)
+    local win n w active
+    win=$(_prd_win)
+    [[ -n "$win" ]] || return 0
+    n=$(tmux list-panes -t "$win" -F x 2>/dev/null | wc -l)
     (( n > 1 )) || return 0
-    w=$(tmux display-message -p -t "$PRD_TMUX_WIN" '#{window_width}' 2>/dev/null)
-    active=$(tmux display-message -p -t "$PRD_TMUX_WIN" '#{pane_id}' 2>/dev/null)
+    w=$(tmux display-message -p -t "$win" '#{window_width}' 2>/dev/null)
+    active=$(tmux display-message -p -t "$win" '#{pane_id}' 2>/dev/null)
     # main-vertical makes the ACTIVE pane the main pane — make it ours first
-    [[ -n "$TMUX_PANE" ]] && tmux select-pane -t "$TMUX_PANE" 2>/dev/null
-    tmux select-layout -t "$PRD_TMUX_WIN" main-vertical 2>/dev/null
+    [[ -n "$PRD_TMUX_PANE" ]] && tmux select-pane -t "$PRD_TMUX_PANE" 2>/dev/null
+    tmux select-layout -t "$win" main-vertical 2>/dev/null
     if [[ "$w" == <-> ]]; then
-        tmux set-window-option -t "$PRD_TMUX_WIN" main-pane-width $(( w * 45 / 100 )) 2>/dev/null
+        tmux set-window-option -t "$win" main-pane-width $(( w * 45 / 100 )) 2>/dev/null
     fi
     # Put focus back where the user had it
-    [[ -n "$active" && "$active" != "$TMUX_PANE" ]] && tmux select-pane -t "$active" 2>/dev/null
+    [[ -n "$active" && "$active" != "$PRD_TMUX_PANE" ]] && tmux select-pane -t "$active" 2>/dev/null
     return 0
 }
 
 prd_pane_borders_on() {
     prd_pane_enabled || return 0
+    _prd_sync_window
     (( PRD_TMUX_BASE_PANES == 1 )) || return 0
+    local win
+    win=$(_prd_win)
+    [[ -n "$win" ]] || return 0
+    # Pane moved windows since borders were turned on: restore the OLD window
+    # first (each window keeps its own border state), then take over the new.
+    if [[ -n "$PRD_TMUX_BORDER_SAVED" && "$PRD_TMUX_BORDER_WIN" != "$win" ]]; then
+        prd_pane_borders_off
+    fi
     [[ -z "$PRD_TMUX_BORDER_SAVED" ]] || return 0
     local v
-    v=$(tmux show-window-options -v -t "$PRD_TMUX_WIN" pane-border-status 2>/dev/null)
+    v=$(tmux show-window-options -v -t "$win" pane-border-status 2>/dev/null)
     if [[ -n "$v" ]]; then
         PRD_TMUX_BORDER_SAVED="$v"
     else
         PRD_TMUX_BORDER_SAVED="unset"
     fi
-    tmux set-window-option -t "$PRD_TMUX_WIN" pane-border-status top 2>/dev/null
-    tmux set-window-option -t "$PRD_TMUX_WIN" pane-border-format ' #{pane_title} ' 2>/dev/null
+    PRD_TMUX_BORDER_WIN="$win"
+    tmux set-window-option -t "$win" pane-border-status top 2>/dev/null
+    tmux set-window-option -t "$win" pane-border-format ' #{pane_title} ' 2>/dev/null
     PRD_TMUX_BORDER_FMT_SET=true
 }
 
 prd_pane_borders_off() {
     prd_pane_enabled || return 0
     [[ -n "$PRD_TMUX_BORDER_SAVED" ]] || return 0
+    # Restore the window the borders were APPLIED to — the pipeline pane may
+    # have moved to a different window since they were turned on.
+    local win="${PRD_TMUX_BORDER_WIN:-$(_prd_win)}"
+    [[ -n "$win" ]] || return 0
     if [[ "$PRD_TMUX_BORDER_SAVED" == "unset" ]]; then
-        tmux set-window-option -u -t "$PRD_TMUX_WIN" pane-border-status 2>/dev/null
+        tmux set-window-option -u -t "$win" pane-border-status 2>/dev/null
     else
-        tmux set-window-option -t "$PRD_TMUX_WIN" pane-border-status "$PRD_TMUX_BORDER_SAVED" 2>/dev/null
+        tmux set-window-option -t "$win" pane-border-status "$PRD_TMUX_BORDER_SAVED" 2>/dev/null
     fi
     if [[ "$PRD_TMUX_BORDER_FMT_SET" == true ]]; then
-        tmux set-window-option -u -t "$PRD_TMUX_WIN" pane-border-format 2>/dev/null
+        tmux set-window-option -u -t "$win" pane-border-format 2>/dev/null
         PRD_TMUX_BORDER_FMT_SET=false
     fi
     PRD_TMUX_BORDER_SAVED=""
+    PRD_TMUX_BORDER_WIN=""
 }
 
 # Count of panes we still have open (from the shared state file).
@@ -1075,8 +1145,14 @@ prd_pane_open() {
     else
         script+=" --log-file ${(q)logf}"
     fi
-    local pane_id
-    pane_id=$(tmux split-window -t "$PRD_TMUX_WIN" -h -p 38 -P -F '#{pane_id}' "$script" 2>/dev/null) || {
+    # Split beside the PIPELINE PANE, not the window captured at startup: pane
+    # ids are stable across join-pane/move-pane, so the viewer follows the
+    # pipeline pane into whatever window it currently occupies. Force mode (no
+    # pane of our own) keeps targeting the init window. Sync first so the
+    # layout/border gate reflects the destination window, pre-split.
+    _prd_sync_window
+    local pane_id target="${PRD_TMUX_PANE:-$PRD_TMUX_WIN}"
+    pane_id=$(tmux split-window -t "$target" -h -p 38 -P -F '#{pane_id}' "$script" 2>/dev/null) || {
         [[ -n "$logf" ]] && rm -f "$logf" 2>/dev/null
         return 1
     }
@@ -1114,8 +1190,8 @@ prd_pane_close() {
     (( n > 1 )) && tmux kill-pane -t "$pane_id" 2>/dev/null
     if (( $(_prd_pane_count) == 0 )); then
         prd_pane_borders_off
-        if [[ -n "$TMUX_PANE" && -n "$PRD_TMUX_MAIN_TITLE_SAVED" ]]; then
-            tmux select-pane -t "$TMUX_PANE" -T "$PRD_TMUX_MAIN_TITLE_SAVED" 2>/dev/null
+        if [[ -n "$PRD_TMUX_PANE" && -n "$PRD_TMUX_MAIN_TITLE_SAVED" ]]; then
+            tmux select-pane -t "$PRD_TMUX_PANE" -T "$PRD_TMUX_MAIN_TITLE_SAVED" 2>/dev/null
         fi
     else
         prd_pane_relayout
@@ -1135,13 +1211,13 @@ prd_pane_cleanup_all() {
     done < "$PRD_PANE_STATE"
     : > "$PRD_PANE_STATE"
     prd_pane_borders_off
-    if [[ -n "$TMUX_PANE" && -n "$PRD_TMUX_MAIN_TITLE_SAVED" ]]; then
-        tmux select-pane -t "$TMUX_PANE" -T "$PRD_TMUX_MAIN_TITLE_SAVED" 2>/dev/null
+    if [[ -n "$PRD_TMUX_PANE" && -n "$PRD_TMUX_MAIN_TITLE_SAVED" ]]; then
+        tmux select-pane -t "$PRD_TMUX_PANE" -T "$PRD_TMUX_MAIN_TITLE_SAVED" 2>/dev/null
     fi
     return 0
 }
 
-prd_pane_init && print -P "%F{cyan}[PANE]%f tmux live agent panes: %F{yellow}on%f (window $PRD_TMUX_WIN; disable: --no-tmux-panes)"
+prd_pane_init && print -P "%F{cyan}[PANE]%f tmux live agent panes: %F{yellow}on%f (beside the pipeline pane, currently window $PRD_TMUX_WIN — agent panes follow window moves; disable: --no-tmux-panes)"
 
 # --- Session Management Functions ---
 
@@ -1769,15 +1845,30 @@ check_staged_prd_changes() {
     [[ ! -d ".git" ]] && return 0
     [[ ! -f "$PRD_FILE" ]] && return 0
 
-    # Check if the PRD (or standalone plan) file is in the staging area
-    if ! git diff --cached --name-only | grep -qxF "$PRD_FILE"; then
-        return 0  # PRD not staged, nothing to do
+    # Check whether the PRD (or standalone plan) file — OR any protected
+    # companion doc — is in the staging area. The resolved PRD = main +
+    # @includes, so a staged companion edit is exactly as consequential as a
+    # staged PRD edit and gets the same classification treatment.
+    local -a staged_prd_files=()
+    local _staged _prot_rel
+    while IFS= read -r _staged; do
+        [[ -z "$_staged" ]] && continue
+        [[ "$_staged" == "$PRD_FILE" ]] && { staged_prd_files+=("$_staged"); continue; }
+        if (( ${+PRD_PROTECTED_FILES} )); then
+            for _prot_rel in "${PRD_PROTECTED_FILES[@]}"; do
+                [[ -z "$_prot_rel" ]] && continue
+                [[ "$_staged" == "${_prot_rel#$PWD/}" ]] && { staged_prd_files+=("$_staged"); break; }
+            done
+        fi
+    done < <(git diff --cached --name-only 2>/dev/null)
+    if (( ${#staged_prd_files[@]} == 0 )); then
+        return 0  # No PRD component staged, nothing to do
     fi
 
-    print -P "%F{yellow}[PRD CHECK]%f Detected staged changes to $PRD_FILE"
+    print -P "%F{yellow}[PRD CHECK]%f Detected staged changes to PRD component(s): ${staged_prd_files[*]}"
 
-    # Get the diff for analysis
-    local PRD_DIFF=$(git diff --cached "$PRD_FILE")
+    # Get the combined diff for analysis
+    local PRD_DIFF=$(git diff --cached -- "${staged_prd_files[@]}")
 
     if [[ -z "$PRD_DIFF" ]]; then
         return 0  # No actual diff content
@@ -1829,10 +1920,10 @@ Output ONLY one word: COSMETIC or SUBSTANTIVE"
 
     if [[ "$CLEAN_RESULT" == "SUBSTANTIVE" ]]; then
         print -P "%F{red}[PRD CHECK]%f Substantive PRD changes detected!"
-        print -P "%F{yellow}[PRD CHECK]%f Removing $PRD_FILE from staging area."
+        print -P "%F{yellow}[PRD CHECK]%f Removing PRD component(s) from staging area: ${staged_prd_files[*]}"
         print -P "%F{yellow}[PRD CHECK]%f To apply PRD changes, commit other files first, then run the pipeline to handle PRD changes properly."
-        git reset HEAD "$PRD_FILE" >/dev/null 2>&1
-        print -P "%F{green}[PRD CHECK]%f $PRD_FILE unstaged. Other staged files remain."
+        git reset HEAD -- "${staged_prd_files[@]}" >/dev/null 2>&1
+        print -P "%F{green}[PRD CHECK]%f PRD component(s) unstaged. Other staged files remain."
     elif [[ "$CLEAN_RESULT" == "COSMETIC" ]]; then
         print -P "%F{green}[PRD CHECK]%f Cosmetic changes only. Updating snapshot..."
         # Find current session and update its snapshot
@@ -1848,6 +1939,48 @@ Output ONLY one word: COSMETIC or SUBSTANTIVE"
         print -P "%F{yellow}[PRD CHECK]%f Could not classify changes. Proceeding without action."
     fi
 }
+
+# --- Protected PRD components (spec files are human-owned) ---
+#
+# The resolved PRD = the main PRD + every @include companion doc. ALL of those
+# files are human-owned and read-only for agents: the pipeline hashes the
+# resolved PRD, so an agent editing spec/ARCHITECTURE.md mid-run is exactly as
+# disruptive as one editing PRD.md (the next `prd` start wedges behind the
+# "PRD has changed" prompt). Three enforcement layers now back the prompts:
+#   1. prd-protect.ts (pi extension, ~/.pi/agent/extensions/) — blocks
+#      write/edit/bash-mutation of these paths at the tool boundary with a
+#      reason telling the agent where findings belong. Activated by the
+#      PRD_PROTECTED env var exported below, so only pipeline-spawned agents
+#      are fenced; interactive `pi` sessions never set it and are unaffected.
+#   2. prd_protect_snapshot/enforce (defined near restore_critical_files) —
+#      deterministic backstop around every agent invocation: any edit that
+#      slipped through is reverted and stashed to $SESSION_DIR/spec_violations/.
+#   3. Prompt injection: PRD_PROTECTED_PROMPT_TXT names the actual files in
+#      every FORBIDDEN OPERATIONS section.
+compute_prd_protection() {
+    # Bug-fix recursion: the child's PRD is the bug report; the REAL spec set
+    # was exported by the parent run and inherited via env. Keep the parent's.
+    [[ "$SKIP_BUG_FINDING" == "true" ]] && return 0
+    collect_prd_includes
+    typeset -ga PRD_PROTECTED_FILES
+    PRD_PROTECTED_FILES=("${_PRD_INCLUDES_FOUND[@]}")
+    if (( ${#PRD_PROTECTED_FILES[@]} )); then
+        export PRD_PROTECTED="${(F)PRD_PROTECTED_FILES}"
+    fi
+    # Prompt-facing bullet list of the protected set, injected into every
+    # FORBIDDEN OPERATIONS section below so the rule names the actual files.
+    PRD_PROTECTED_PROMPT_TXT=""
+    local _p _rel
+    for _p in "${PRD_PROTECTED_FILES[@]}"; do
+        [[ -f "$_p" ]] || continue
+        _rel="${_p#$PWD/}"; [[ "$_rel" == "$_p" ]] && _rel="$_p"
+        PRD_PROTECTED_PROMPT_TXT+="  - \`$_rel\` — PRD component (READ-ONLY, owned by humans; part of the resolved PRD)"$'\n'
+    done
+    [[ -z "$PRD_PROTECTED_PROMPT_TXT" ]] && \
+        PRD_PROTECTED_PROMPT_TXT="  - \`$PRD_FILE\` — the PRD / plan document (READ-ONLY, owned by humans)"
+}
+
+compute_prd_protection
 
 # Run the staged PRD check
 check_staged_prd_changes
@@ -1887,6 +2020,7 @@ if [[ "$STANDALONE_PLAN" != "true" && ! -f "$PRD_FILE" && "$SKIP_BUG_FINDING" !=
             if [[ -n "$_PM_PLAN" && -f "$_PM_PLAN" ]]; then
                 PRD_FILE="$_PM_PLAN"
                 STANDALONE_PLAN=true
+                compute_prd_protection
                 print -P "%F{magenta}[PLAN]%f No PRD file found; latest session is a standalone-plan session."
                 print -P "%F{magenta}[PLAN]%f Resuming standalone-plan mode with: $_PM_PLAN"
             fi
@@ -2205,6 +2339,9 @@ elif [[ -f "$PRD_FILE" ]]; then
     fi
 fi
 
+# Point the PRD-PROTECT block reasons at this session's findings directory.
+[[ -n "${PRD_PROTECTED:-}" && -n "${SESSION_DIR:-}" ]] && export PRD_PROTECTED_REDIRECT="$SESSION_DIR/architecture"
+
 # Auto-detect bug hunt cycle: check for actionable bug hunt tasks
 # Sets RESUME_BUGFIX_TASKS_FILE if found, so bug hunt section can resume properly
 # NOTE: Failed items do NOT trigger auto-resume - use `tsk next --failed` to retry them
@@ -2450,6 +2587,7 @@ For every Subtask, the \`context_scope\` must be a **strict set of instructions*
 Documentation drift is the #1 cause of stale README/feature overviews. Every breakdown MUST handle docs in exactly one of two ways:
 
 *   **MODE A — DOC-WITH-WORK (default):** If a subtask changes user-facing behavior, configuration surface, CLI flags, env vars, public API, or exported types, the docs that this specific change touches (e.g. \`docs/CONFIGURATION.md\`, \`docs/*.md\`, JSDoc on the exported symbol) MUST be updated **as part of that same subtask** — declared explicitly in its \`context_scope\` DOCS line. Do NOT spin up a separate subtask for per-feature docs; they ride with the implementing subtask, exactly like tests do under §3.
+*   **SPEC FILES ARE EXEMPT FROM MODE A:** the PRD and every companion doc listed in NEVER MODIFY are REQUIREMENT SOURCES, not "docs the change touches" — never update them to match your findings, and never treat a discovered spec gap as a doc-sync task. Research findings and spec improvements go to \`$SESSION_DIR/architecture/\` and into \`context_scope\`; the human owns the spec files.
 *   **MODE B — CHANGESET-LEVEL DOCS (final to-do):** If the changeset has documentation implications that are **cross-cutting** — i.e. they only make sense once the whole change is in place, such as \`README.md\` feature blurbs, top-level capability lists, architecture overviews, or a new section that summarizes the entire delta — add a **FINAL Task** at the very end of the breakdown titled \"Sync changeset-level documentation\" (id: last Task id in the last Milestone). Its subtasks enumerate each changeset-level doc file to update and must declare \`dependencies\` on **every** implementing subtask they summarize, so it runs last. This is the catch-all that prevents a coherent delta from shipping with a stale README.
 
 *   **DECISION RULE:** Per-file/touched docs → Mode A (with the work). Whole-feature/overview docs → Mode B (final task). When in doubt, use BOTH — a subtask updates the doc it directly touches (A), and a final task sweeps the README/overview (B).
@@ -2557,7 +2695,8 @@ The \`prd_selectors\` field references specific PRD sections that will be extrac
 **You are a TASK BREAKDOWN agent. You create the task hierarchy ONLY.**
 
 ### NEVER MODIFY:
-- \`PRD.md\` - The product requirements document (READ-ONLY, owned by humans)
+- The resolved PRD — \`PRD.md\` PLUS every companion doc below (the pipeline hashes ALL of it; editing any one of them wedges the session):
+$PRD_PROTECTED_PROMPT_TXT
 - \`.gitignore\` - Never modify gitignore
 - Source code files - you are planning, not implementing
 - Any existing tasks.json in other directories - create ONLY at specified path
@@ -2801,7 +2940,8 @@ Store the PRP and documentation at the path specified in your instructions.
 **You are a RESEARCH agent creating a PRP. You do NOT modify the codebase or pipeline.**
 
 ### NEVER MODIFY:
-- \`PRD.md\` - The product requirements document (READ-ONLY, owned by humans)
+- The resolved PRD — \`PRD.md\` plus every companion doc below (READ-ONLY, owned by humans; the pipeline hashes all of it):
+$PRD_PROTECTED_PROMPT_TXT
 - \`**/tasks.json\` - Any tasks.json file anywhere (owned by orchestrator)
 - \`**/prd_snapshot.md\` - Any PRD snapshots (owned by orchestrator)
 - \`.gitignore\` - Never add plan/, PRD.md, or task files to gitignore
@@ -3218,7 +3358,8 @@ If a fundamental issue with the plan is found, halt and produce a thorough expla
 The following files and directories are managed by the orchestration pipeline and you must NEVER read, modify, delete, move, or reference them in any way:
 
 ### NEVER MODIFY:
-- \`PRD.md\` - The product requirements document (READ-ONLY, owned by humans)
+- The resolved PRD — \`PRD.md\` plus every companion doc below (READ-ONLY, owned by humans; the pipeline hashes all of it):
+$PRD_PROTECTED_PROMPT_TXT
 - \`plan/\` - The entire plan directory and all contents (owned by orchestrator)
 - \`**/tasks.json\` - Any tasks.json file anywhere (owned by orchestrator)
 - \`**/prd_snapshot.md\` - Any PRD snapshots (owned by orchestrator)
@@ -3332,6 +3473,8 @@ We are preparing to commit. Ensure the repo is clean.
 
 ### NEVER MODIFY OR DELETE:
 - \`$PRD_FILE\` - The product requirements document / standalone plan file in the project root (NEVER DELETE, MOVE, OR TOUCH). Owned by humans.
+- Every PRD companion doc (same rule as $PRD_FILE — READ-ONLY, human-owned, hashed by the pipeline):
+$PRD_PROTECTED_PROMPT_TXT
 - \`**/PRP.md\` - Plan Research Protocol files. NEVER delete, move, or overwrite. They are pipeline control files, NOT scratch files.
 - \`plan/\` - NEVER create, delete, or modify plan directories or anything inside them
 - \`**/tasks.json\` - NEVER touch any tasks.json file
@@ -3482,7 +3625,8 @@ The file must maintain this structure:
 **You are a TASK UPDATE agent. You modify the task hierarchy ONLY.**
 
 ### NEVER MODIFY:
-- \`PRD.md\` - The product requirements document (READ-ONLY, owned by humans)
+- The resolved PRD — \`PRD.md\` plus every companion doc below (READ-ONLY, owned by humans; the pipeline hashes all of it):
+$PRD_PROTECTED_PROMPT_TXT
 - \`.gitignore\` - Never modify gitignore
 - Source code files - you are planning, not implementing
 - \`prd_snapshot.md\` - You read this for comparison only
@@ -3634,7 +3778,8 @@ notes" report as clean and silently dropped real findings.)
 **You are a VALIDATION agent. You test and report. You do NOT fix code or modify the pipeline.**
 
 ### NEVER MODIFY:
-- \`PRD.md\` - The product requirements document (READ-ONLY)
+- The resolved PRD — \`PRD.md\` plus every companion doc below (READ-ONLY, owned by humans; the pipeline hashes all of it):
+$PRD_PROTECTED_PROMPT_TXT
 - \`plan/\` - The entire plan directory and all contents
 - \`**/tasks.json\` - Any tasks.json file anywhere
 - \`.gitignore\` - Never add plan/, PRD.md, or task files to gitignore
@@ -3786,6 +3931,8 @@ bugs array:
 
 ### NEVER DELETE, MOVE, OR MODIFY:
 - \`PRD.md\` - The product requirements document (READ-ONLY, owned by humans). NEVER delete or move it.
+- Every PRD companion doc (same rule — READ-ONLY, human-owned, hashed by the pipeline):
+$PRD_PROTECTED_PROMPT_TXT
 - \`**/PRP.md\` - Plan Research Protocol files. NEVER delete, move, or overwrite them.
 - \`plan/\` - The entire plan directory and all contents (sessions, PRPs, snapshots)
 - \`**/TEST_RESULTS.md\` - Bug report files (the orchestrator renders these from your JSON; do not write them yourself)
@@ -4810,12 +4957,14 @@ $issue_feedback
         # runners, headless editors) that can hang. Previously --no-session made
         # these invisible in session history and un-resumable.
         # Use pipefail to get the agent's exit status, not tee's
+        prd_protect_snapshot
         setopt pipefail
         prd_pane_open "impl $id" "prd-impl-$(basename "$dirname")"
         $IMPL_AGENT --session-id "prd-impl-$(basename "$dirname")" -p "$PRP_EXECUTE_PROMPT Execute the PRP for $(get_scope_name) $id. The PRP file is located at: $dirname/PRP.md. READ IT NOW." < /dev/null 2>&1 | tee "$agent_output_file"
         agent_exit_status=$?
         unsetopt pipefail
         prd_pane_close
+        prd_protect_enforce "impl-${id//./}"
 
         # Success - break out of retry loop
         if [[ $agent_exit_status -eq 0 ]]; then
@@ -4985,11 +5134,13 @@ FEEDBACK_EOF
         if [[ -n "$modified_files" || -n "$untracked_files" ]]; then
             print -P "%F{yellow}[VERIFY]%f $id changed files but emitted no success signal — prompting agent to confirm (run tests, emit result)..."
             local verify_out=$(mktemp)
+            prd_protect_snapshot
             setopt pipefail
             prd_pane_open "impl $id (verify)" "prd-impl-$(basename "$dirname")"
             $IMPL_AGENT --session-id "prd-impl-$(basename "$dirname")" -p "For $(get_scope_name) $id you modified files but did not emit a final result. Run this item's tests now. If they pass, output exactly: {\"result\":\"success\"}. If something is genuinely wrong, output: {\"result\":\"issue\",\"message\":\"...\"} and explain." < /dev/null 2>&1 | tee "$verify_out" >/dev/null
             unsetopt pipefail
             prd_pane_close
+            prd_protect_enforce "verify-${id//./}"
             if [[ "$SHUTDOWN_REQUESTED" == "true" ]]; then
                 rm -f "$verify_out"
                 print -P "%F{yellow}[INTERRUPTED]%f Re-prompt interrupted for $id - rolling back to Planned"
@@ -5042,8 +5193,10 @@ run_with_retry() {
     unset PRD_PANE_LABEL PRD_PANE_SESSION 2>/dev/null
     [[ -n "$_pl" ]] && prd_pane_open "$_pl" "$_ps"
     local _log="$PRD_PANE_LOG"
+    prd_protect_snapshot
     _run_with_retry_core "$@"
     local _rc=$?
+    prd_protect_enforce "${1:t}"
     [[ -n "$PRD_PANE_CUR" ]] && prd_pane_close
     [[ -n "$_log" ]] && rm -f "$_log" 2>/dev/null
     return $_rc
@@ -5118,8 +5271,10 @@ run_with_retry_stdin() {
         fi
     fi
     local _log="$PRD_PANE_LOG"
+    prd_protect_snapshot
     _run_with_retry_stdin_core "$@"
     local _rc=$?
+    prd_protect_enforce "${2:t}"
     [[ -n "$PRD_PANE_CUR" ]] && prd_pane_close
     [[ -n "$_log" ]] && rm -f "$_log" 2>/dev/null
     return $_rc
@@ -5180,8 +5335,10 @@ run_agent_stdin() {
     unset PRD_PANE_LABEL PRD_PANE_SESSION 2>/dev/null
     [[ -n "$_pl" ]] && prd_pane_open "$_pl" "$_ps"
     local _log="$PRD_PANE_LOG"
+    prd_protect_snapshot
     _run_agent_stdin_core "$@"
     local _rc=$?
+    prd_protect_enforce "${2:t}"
     [[ -n "$PRD_PANE_CUR" ]] && prd_pane_close
     [[ -n "$_log" ]] && rm -f "$_log" 2>/dev/null
     return $_rc
@@ -5474,6 +5631,64 @@ restore_critical_files() {
     done
 }
 
+# --- Deterministic protected-spec backstop (layer 2; see compute_prd_protection) ---
+#
+# prd-protect.ts blocks protected writes at the pi tool boundary, but it is a
+# fence, not a vault (bash screening is heuristic). This backstop is the
+# deterministic layer: snapshot the protected files BEFORE each agent
+# invocation, then enforce AFTER — any file whose content changed gets its
+# rejected edit STASHED (nothing is ever lost) under
+#   $SESSION_DIR/spec_violations/<timestamp>_<label>/<relpath>
+# and the pre-call content restored, loudly. Because the snapshot is taken
+# per agent call, human edits made BEFORE a call are preserved as the
+# baseline; only edits that appear DURING an agent call are violations.
+PRD_PROTECT_TMP=""
+prd_protect_snapshot() {
+    [[ -n "$PRD_PROTECTED" ]] || return 0
+    if [[ -z "$PRD_PROTECT_TMP" ]]; then
+        PRD_PROTECT_TMP=$(mktemp -d /tmp/prd-protect.XXXXXX 2>/dev/null) || { PRD_PROTECT_TMP=""; return 0; }
+        : > "$PRD_PROTECT_TMP/index"
+    fi
+    local p rel
+    while IFS= read -r p; do
+        [[ -z "$p" || ! -f "$p" ]] && continue
+        rel="${p#$PWD/}"; [[ "$rel" == "$p" ]] && rel="$p"
+        mkdir -p "$PRD_PROTECT_TMP/$(dirname "$rel")"
+        cp -p -- "$p" "$PRD_PROTECT_TMP/$rel"
+        grep -qxF "$rel" "$PRD_PROTECT_TMP/index" 2>/dev/null || print -r -- "$rel" >> "$PRD_PROTECT_TMP/index"
+    done < <(print -r -- "$PRD_PROTECTED")
+}
+
+# Revert + stash any protected file modified since the last snapshot.
+# Usage: prd_protect_enforce <label>   (label names the agent step in the stash dir)
+prd_protect_enforce() {
+    local label="${1:-agent}"
+    label="${label//[^A-Za-z0-9._-]/_}"
+    [[ -n "$PRD_PROTECTED" && -n "$PRD_PROTECT_TMP" && -f "$PRD_PROTECT_TMP/index" ]] || return 0
+    local rel p violated=0 stash_base stash
+    stash_base="${SESSION_DIR:-/tmp}/spec_violations"
+    while IFS= read -r rel; do
+        [[ -z "$rel" ]] && continue
+        p="$PWD/$rel"; [[ "$rel" == /* ]] && p="$rel"
+        [[ -f "$PRD_PROTECT_TMP/$rel" ]] || continue
+        if ! cmp -s -- "$p" "$PRD_PROTECT_TMP/$rel"; then
+            violated=$((violated+1))
+            stash="$stash_base/$(date +%Y%m%d-%H%M%S)_${label}"
+            mkdir -p "$stash/$(dirname "$rel")"
+            cp -- "$p" "$stash/$rel"
+            cp -p -- "$PRD_PROTECT_TMP/$rel" "$p"
+            print -P "%F{red}%B[PRD-PROTECT]%b%f AGENT MODIFIED PROTECTED FILE: $rel"
+            print -P "%F{red}[PRD-PROTECT]%f Reverted; rejected edit stashed at $stash/$rel"
+        fi
+    done < "$PRD_PROTECT_TMP/index"
+    if (( violated > 0 )); then
+        print -P "%F{red}[PRD-PROTECT]%f Spec/PRD files are human-owned (read-only for agents). Findings belong in ${PRD_PROTECTED_REDIRECT:-the session's architecture/ dir}."
+        print -P "%F{red}[PRD-PROTECT]%f If the spec genuinely needs this change, apply the stashed edit by hand and re-run."
+    fi
+    return 0
+}
+# --- end protected-spec backstop ---
+
 # Bounded retry for stagecoach commits. DELIBERATELY separate from run_with_retry,
 # whose exit-124 special-case is correct for the IMPLEMENTATION/PRP agents (a 124
 # there means a hung subprocess — headless editor / test runner — that would just
@@ -5578,6 +5793,7 @@ launch_commit_async() {
 # await_inflight_commit is also called explicitly before every exec "$0".)
 _exit_await_commit() {
     prd_pane_cleanup_all   # close agent panes first; nothing watches them anymore
+    [[ -n "$PRD_PROTECT_TMP" ]] && rm -rf "$PRD_PROTECT_TMP"
     [[ "$FORCE_SHUTDOWN" == "true" ]] && return 0
     await_inflight_commit
 }
@@ -5596,6 +5812,11 @@ smart_commit() {
     await_inflight_commit
 
     print -P "%F{blue}[GIT]%f Staging changes..."
+    # Last-line spec guard (layer 2): revert + stash any protected-file edit
+    # that appeared since the last agent call (e.g. written by an orphaned
+    # background process an agent spawned). Runs BEFORE `git add -A` so a
+    # violation can never be staged, let alone committed.
+    prd_protect_enforce "pre-commit"
     git add -A
 
     # Restore PRD.md / PRP.md if an agent deleted them (see restore_critical_files)
@@ -6153,7 +6374,8 @@ if [[ -f "validation_report.md" ]]; then
         2. Fix the code to resolve these issues.
         3. Verify your fixes.
 
-        FORBIDDEN: Only edit source files to fix the reported issues. NEVER delete or move PRD.md, any PRP.md, anything under plan/, tasks.json, prd_snapshot.md, or TEST_RESULTS.md - these are pipeline state owned by humans / the orchestrator."
+        FORBIDDEN: Only edit source files to fix the reported issues. NEVER delete or move PRD.md, any PRP.md, anything under plan/, tasks.json, prd_snapshot.md, or TEST_RESULTS.md - these are pipeline state owned by humans / the orchestrator. The same rule covers every PRD companion doc (READ-ONLY, human-owned, hashed by the pipeline):
+$PRD_PROTECTED_PROMPT_TXT"
 
         # Give the fixer its own generous watchdog budget (FIX_TIMEOUT, default
         # 4h) — same override pattern validation uses. The default PI_AGENT_TIMEOUT
@@ -6491,12 +6713,14 @@ Output your JSON verdict now.'
             # nudging works even when no transcript was captured up front.
             # resolve_bug_verdict still sees it and picks the LAST valid object.
             # pipefail gives us the agent exit status, not tee.
+            prd_protect_snapshot
             setopt pipefail
             prd_pane_open "bug hunt (nudge $nudge_attempt)" "$BUG_HUNT_SESSION_ID"
             $BUG_FINDER_AGENT --session-id "$BUG_HUNT_SESSION_ID" -p "$NUDGE_PROMPT" < /dev/null 2>&1 | tee -a "$BUG_HUNT_TRANSCRIPT" >/dev/null
             nudge_rc=$?
             unsetopt pipefail
             prd_pane_close
+            prd_protect_enforce "bughunt-nudge"
             # ALWAYS re-resolve -- never break on a non-zero exit (see above).
             VERDICT_LINE=$(resolve_bug_verdict "$BUG_HUNT_TRANSCRIPT" "$BUG_RESULTS_JSON" 2>/dev/null)
             BUG_VERDICT=$(echo "$VERDICT_LINE" | jq -r '.verdict // "invalid"' 2>/dev/null)
