@@ -1,0 +1,682 @@
+#!/usr/bin/env python3
+"""prd-sv — supervisor toolbox for run-prd.sh (standard library only).
+
+A small, stable interface for the failure supervisor (and for the pipeline's
+own hang monitor) so nobody has to hand-roll jq over raw session JSONL:
+
+  prd-sv transcript <session-id|file> [--last N] [--calls] [--errors]
+                    [--stats] [--grep RE] [--full]
+      Condensed timeline of an agent session: prompts, replies, tool calls,
+      tool results (ok/ERROR + duration), and any tool call still OPEN.
+      Understands pi session files, `pi --mode json` logs and claude sessions.
+
+  prd-sv agents
+      Every agent this pipeline session has launched: role, item, wrapper
+      (= harness + model), session id, kickoff-prompt file, running or not.
+
+  prd-sv ask <role> <item|-> <message|@file|-> [--allow-edits]
+      Talk to an agent in ITS OWN session with ITS ORIGINAL wrapper/model
+      (roles: impl, research, breakdown, delta). If the session no longer
+      exists the agent is re-invoked fresh and pointed at its original
+      kickoff prompt and artifacts. Prints the reply.
+
+  prd-sv procs <tag>            process tree of a running (tagged) agent
+  prd-sv probe --tag T ...      hang heuristics as JSON (used by the monitor)
+  prd-sv reap <tag> [--pids a,b] [--nudge]
+                                kill a tagged agent tree, or only some of its
+                                descendants (--nudge refuses the agent itself)
+  prd-sv caps                   MCP servers / skills / agent wrappers that a
+                                supervisor decision may grant
+
+Environment (exported by run-prd.sh): PRD_SV_SESSION_DIR (plan session dir;
+the registry lives in <dir>/agents), PRD_SV_ASK_TIMEOUT (default 900s).
+"""
+import argparse
+import glob
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+TAG_VAR = "PRD_AGENT_TAG"
+
+# Programs that sit on a terminal waiting for a human. An agent's tool call
+# that lands in one of these never returns by itself.
+INTERACTIVE_RE = re.compile(
+    r"(^|[/\s])(n?vim?|vi|nano|pico|emacs|less|more|most|man|top|htop|btop|watch|gdb|lldb"
+    r"|ssh|sudo|su|passwd|mysql|psql|sqlite3|irb|tig|lazygit|fzf|dialog|whiptail"
+    r"|ssh-askpass|pinentry[\w-]*)(\s|$)"
+    r"|git\s+(rebase\s+(-i|--interactive)|add\s+(-p|-i|--patch|--interactive)|mergetool|difftool)"
+    r"|git\s+commit(?!.*(\s-m|\s--message|\s-F|\s--file|--no-edit|\s-C\s))"
+    r"|(^|[/\s])(python[\d.]*|node|bun|deno|ruby|bash|zsh|sh)\s*$"
+)
+# Long-lived foreground servers / watchers: legitimate programs, wrong mode.
+SERVER_RE = re.compile(
+    r"(\s--watch(All)?\b|\s-w(\s|$)|\bnodemon\b|\btail\s+(-\w*f|--follow)"
+    r"|\bnpm\s+(run\s+)?(start|dev|serve|watch)\b|\b(pnpm|yarn|bun)\s+(run\s+)?(start|dev|serve|watch)\b"
+    r"|\bvite(\s+(dev|serve|preview))?\s*$|\bnext\s+(dev|start)\b|webpack(-dev-server|\s+serve)"
+    r"|http\.server|\bflask\s+run\b|\buvicorn\b|\bgunicorn\b|\brails\s+s(erver)?\b|\bcargo\s+watch\b"
+    r"|\bdocker\s+(logs\s+.*-f|compose\s+up(?!.*\s-d))|\bvitest(?!.*\brun\b)(\s|$)|\bjournalctl\s+.*-f"
+    r"|\bsleep\s+(\d{4,}|inf))"
+)
+AGENT_COMM_RE = re.compile(r"^(timeout|pi|pi-bolt|claude|node|bun)$")
+
+
+def die(msg, code=2):
+    sys.stderr.write("prd-sv: %s\n" % msg)
+    sys.exit(code)
+
+
+def oneline(s, n):
+    s = " ".join(str(s).split())
+    return s if len(s) <= n else s[: max(n - 1, 1)] + "…"
+
+
+def clip(s, n):
+    """Head+tail truncation: errors usually live at the END of tool output."""
+    s = str(s).strip()
+    if n <= 0 or len(s) <= n:
+        return s
+    half = n // 2
+    return s[:half] + " …[%d chars cut]… " % (len(s) - 2 * half) + s[-half:]
+
+
+# ---------------------------------------------------------------- sessions --
+def pi_sessions_dir(cwd):
+    base = os.environ.get("PI_CODING_AGENT_DIR") or os.path.expanduser("~/.pi/agent")
+    base = os.path.expanduser(base)
+    s = cwd.lstrip("/").replace(":", "-").replace("/", "-")
+    return os.path.join(base, "sessions", "--%s--" % s)
+
+
+def claude_session_file(cwd, name):
+    hexd = hashlib.md5(("%s:%s" % (cwd, name)).encode()).hexdigest()
+    uuid = "%s-%s-4%s-8%s-%s" % (hexd[0:8], hexd[8:12], hexd[13:16], hexd[17:20], hexd[20:32])
+    proj = re.sub(r"[^A-Za-z0-9]", "-", cwd)
+    return os.path.expanduser("~/.claude/projects/%s/%s.jsonl" % (proj, uuid))
+
+
+def session_files(sid, cwd=None):
+    """All on-disk files for a session id (pi and/or claude), oldest first."""
+    cwd = cwd or os.getcwd()
+    if os.path.isfile(sid):
+        return [sid]
+    found = glob.glob(os.path.join(pi_sessions_dir(cwd), "*_" + sid + ".jsonl"))
+    cf = claude_session_file(cwd, sid)
+    if os.path.isfile(cf):
+        found.append(cf)
+    return sorted(found, key=os.path.getmtime)
+
+
+def to_epoch(v):
+    if v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return v / 1000.0 if v > 1e11 else float(v)
+    try:
+        return datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+
+def text_of(content):
+    if isinstance(content, str):
+        return content
+    out = []
+    for b in content or []:
+        if isinstance(b, dict):
+            if b.get("type") == "text":
+                out.append(b.get("text", ""))
+            elif b.get("type") == "tool_result":
+                out.append(text_of(b.get("content")))
+        elif isinstance(b, str):
+            out.append(b)
+    return "\n".join(out)
+
+
+def fmt_args(args):
+    if not isinstance(args, dict):
+        return str(args)
+    for k in ("command", "cmd", "file_path", "path", "pattern", "url", "query"):
+        if args.get(k):
+            rest = {x: y for x, y in args.items() if x != k}
+            extra = (" " + json.dumps(rest)) if rest and k not in ("command", "cmd") else ""
+            return str(args[k]) + extra
+    return json.dumps(args)
+
+
+def parse_events(path):
+    """Normalize one session/log file into a list of event dicts."""
+    ev = []
+    try:
+        fh = open(path, "r", errors="replace")
+    except OSError as e:
+        die("cannot read %s: %s" % (path, e))
+    with fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line[0] != "{":
+                continue
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            t = d.get("type")
+            rec_ts = to_epoch(d.get("timestamp"))
+            msg = d.get("message") if isinstance(d.get("message"), dict) else None
+            if t in ("message", "message_end") and msg:  # pi
+                role = msg.get("role")
+                ts = rec_ts or to_epoch(msg.get("timestamp"))
+                if role == "user":
+                    ev.append({"t": ts, "k": "user", "text": text_of(msg.get("content"))})
+                elif role == "assistant":
+                    for b in msg.get("content") or []:
+                        if not isinstance(b, dict):
+                            continue
+                        bt = b.get("type")
+                        if bt == "text" and (b.get("text") or "").strip():
+                            ev.append({"t": ts, "k": "ai", "text": b["text"]})
+                        elif bt == "thinking" and (b.get("thinking") or "").strip():
+                            ev.append({"t": ts, "k": "think", "text": b["thinking"]})
+                        elif bt == "toolCall":
+                            ev.append({"t": ts, "k": "call", "id": b.get("id"),
+                                       "name": b.get("name", "?"), "text": fmt_args(b.get("arguments"))})
+                    if msg.get("errorMessage") or msg.get("stopReason") == "error":
+                        ev.append({"t": ts, "k": "error",
+                                   "text": msg.get("errorMessage") or "assistant turn ended in error"})
+                elif role == "toolResult":
+                    ev.append({"t": to_epoch(msg.get("timestamp")) or ts, "k": "result",
+                               "id": msg.get("toolCallId"), "name": msg.get("toolName", "?"),
+                               "err": bool(msg.get("isError")), "text": text_of(msg.get("content"))})
+            elif t in ("assistant", "user") and msg:  # claude
+                content = msg.get("content")
+                if t == "assistant":
+                    for b in content if isinstance(content, list) else []:
+                        bt = b.get("type")
+                        if bt == "text" and (b.get("text") or "").strip():
+                            ev.append({"t": rec_ts, "k": "ai", "text": b["text"]})
+                        elif bt == "thinking" and (b.get("thinking") or "").strip():
+                            ev.append({"t": rec_ts, "k": "think", "text": b["thinking"]})
+                        elif bt == "tool_use":
+                            ev.append({"t": rec_ts, "k": "call", "id": b.get("id"),
+                                       "name": b.get("name", "?"), "text": fmt_args(b.get("input"))})
+                else:
+                    if isinstance(content, str):
+                        ev.append({"t": rec_ts, "k": "user", "text": content})
+                    for b in content if isinstance(content, list) else []:
+                        if b.get("type") == "tool_result":
+                            ev.append({"t": rec_ts, "k": "result", "id": b.get("tool_use_id"),
+                                       "name": "", "err": bool(b.get("is_error")),
+                                       "text": text_of(b.get("content"))})
+                        elif b.get("type") == "text":
+                            ev.append({"t": rec_ts, "k": "user", "text": b.get("text", "")})
+    # pair calls with results → durations, numbering, open calls
+    calls = {}
+    n = 0
+    for e in ev:
+        if e["k"] == "call":
+            n += 1
+            e["n"] = n
+            e["open"] = True
+            if e.get("id"):
+                calls[e["id"]] = e
+        elif e["k"] == "result":
+            c = calls.get(e.get("id"))
+            if c:
+                c["open"] = False
+                e["n"] = c["n"]
+                e["name"] = e.get("name") or c["name"]
+                if c.get("t") and e.get("t"):
+                    e["dur"] = max(0.0, e["t"] - c["t"])
+                    c["dur"] = e["dur"]
+    return ev
+
+
+def load_events(sid, cwd=None):
+    files = session_files(sid, cwd)
+    if not files:
+        die("no session file found for '%s' (looked in %s and ~/.claude/projects)"
+            % (sid, pi_sessions_dir(cwd or os.getcwd())), 1)
+    ev = []
+    for f in files:
+        ev.extend(parse_events(f))
+    return ev, files
+
+
+def fmt_dur(s):
+    if s is None:
+        return "?"
+    s = int(s)
+    return "%ds" % s if s < 120 else "%dm%02ds" % (s // 60, s % 60)
+
+
+def cmd_transcript(a):
+    ev, files = load_events(a.session)
+    now = time.time()
+    lim = 0 if a.full else a.width
+    if a.stats:
+        calls = [e for e in ev if e["k"] == "call"]
+        errs = [e for e in ev if e["k"] == "result" and e.get("err")]
+        opened = [e for e in calls if e.get("open")]
+        ts = [e["t"] for e in ev if e.get("t")]
+        print("files: %s" % ", ".join(files))
+        print("events: %d  tool calls: %d  tool errors: %d  assistant errors: %d"
+              % (len(ev), len(calls), len(errs), len([e for e in ev if e["k"] == "error"])))
+        if ts:
+            print("span: %s → %s (%s); last activity %s ago"
+                  % (datetime.fromtimestamp(ts[0]).strftime("%F %T"),
+                     datetime.fromtimestamp(ts[-1]).strftime("%T"),
+                     fmt_dur(ts[-1] - ts[0]), fmt_dur(now - ts[-1])))
+        for e in sorted([c for c in calls if c.get("dur")], key=lambda c: -c["dur"])[:8]:
+            print("  slow  #%d %s %s: %s" % (e["n"], fmt_dur(e["dur"]), e["name"], oneline(e["text"], 140)))
+        for e in opened[-3:]:
+            print("  OPEN  #%d %s (no result, started %s ago): %s"
+                  % (e["n"], e["name"], fmt_dur(now - e["t"]) if e.get("t") else "?", oneline(e["text"], 140)))
+        return
+    sel = ev
+    if a.calls:
+        sel = [e for e in ev if e["k"] in ("call", "result")]
+    if a.errors:
+        bad = {e.get("n") for e in ev if e["k"] == "result" and e.get("err")}
+        sel = [e for e in ev if e["k"] == "error" or (e.get("n") in bad and e["k"] in ("call", "result"))]
+    if not a.think:
+        sel = [e for e in sel if e["k"] != "think"]
+    if a.grep:
+        rx = re.compile(a.grep, re.I)
+        sel = [e for e in sel if rx.search(e.get("text", "") or "") or rx.search(e.get("name", "") or "")]
+    total = len(sel)
+    if a.last and total > a.last:
+        sel = sel[-a.last:]
+        print("… %d earlier events omitted (use --last N / --grep / --calls / --errors) …" % (total - len(sel)))
+    for e in sel:
+        stamp = datetime.fromtimestamp(e["t"]).strftime("%H:%M:%S") if e.get("t") else "--:--:--"
+        k = e["k"]
+        if k == "user":
+            print("[%s] PROMPT  %s" % (stamp, clip(e["text"], lim * 2 if lim else 0)))
+        elif k == "ai":
+            print("[%s] AGENT   %s" % (stamp, clip(e["text"], lim * 3 if lim else 0)))
+        elif k == "think":
+            print("[%s] think   %s" % (stamp, clip(e["text"], lim)))
+        elif k == "error":
+            print("[%s] ERROR   %s" % (stamp, clip(e["text"], lim * 2 if lim else 0)))
+        elif k == "call":
+            tail = ""
+            if e.get("open"):
+                tail = "   <== OPEN: no result yet, started %s ago" % (fmt_dur(now - e["t"]) if e.get("t") else "?")
+            print("[%s] CALL #%d %s: %s%s" % (stamp, e["n"], e["name"], clip(e["text"], lim * 2 if lim else 0), tail))
+        elif k == "result":
+            print("[%s] RESULT #%s %s %s: %s" % (stamp, e.get("n", "?"), "ERROR" if e.get("err") else "ok",
+                                                 fmt_dur(e.get("dur")), clip(e["text"], lim * 2 if lim else 0)))
+
+
+# ---------------------------------------------------------------- registry --
+def registry_dir():
+    d = os.environ.get("PRD_SV_SESSION_DIR")
+    if not d:
+        die("PRD_SV_SESSION_DIR is not set (run-prd.sh exports it for the supervisor)")
+    return os.path.join(d, "agents")
+
+
+def registry_entries():
+    out = []
+    for f in sorted(glob.glob(os.path.join(registry_dir(), "*.json"))):
+        try:
+            with open(f) as fh:
+                e = json.load(fh)
+            e["_file"] = f
+            out.append(e)
+        except Exception:
+            continue
+    return out
+
+
+def find_entry(role, item):
+    key = (item or "-").replace(".", "")
+    cands = [e for e in registry_entries() if e.get("role") == role]
+    if role in ("breakdown", "delta") and cands:
+        return max(cands, key=lambda e: e.get("started", 0))
+    exact = [e for e in cands if e.get("key") == key or e.get("item") == item]
+    if exact:
+        return max(exact, key=lambda e: e.get("started", 0))
+    die("no '%s' agent registered for item '%s' (see: prd-sv agents)" % (role, item), 1)
+
+
+def cmd_agents(a):
+    for e in registry_entries():
+        alive = bool(tagged_pids(e.get("tag"))) if e.get("tag") else False
+        files = session_files(e.get("session", ""), e.get("cwd")) if e.get("session") else []
+        print("%-9s item=%-14s agent=%-6s session=%s%s%s"
+              % (e.get("role"), e.get("item") or "-", e.get("agent"), e.get("session") or "(none)",
+                 "  [RUNNING]" if alive else "", "" if files or not e.get("session") else "  [session file gone]"))
+        if e.get("prompt_file"):
+            print("          kickoff prompt: %s" % e["prompt_file"])
+        if e.get("args"):
+            print("          extra args: %s" % " ".join(e["args"]))
+
+
+def cmd_ask(a):
+    e = find_entry(a.role, a.item)
+    if e.get("tag") and tagged_pids(e["tag"]):
+        die("that agent is RUNNING right now (tag %s); a live print-mode agent cannot be "
+            "messaged. Inspect it with `prd-sv transcript %s` / `prd-sv procs %s`."
+            % (e["tag"], e.get("session"), e["tag"]), 3)
+    msg = a.message
+    if msg == "-":
+        msg = sys.stdin.read()
+    elif msg.startswith("@"):
+        with open(msg[1:]) as fh:
+            msg = fh.read()
+    cwd = e.get("cwd") or os.getcwd()
+    sid = e.get("session")
+    have_session = bool(sid and session_files(sid, cwd))
+    head = ["[MESSAGE FROM THE PIPELINE SUPERVISOR]",
+            "The pipeline supervisor is investigating a failure and needs your input."]
+    if not a.allow_edits:
+        head.append("Do NOT modify, create or delete any files and do not run state-changing "
+                    "commands: answer the question only, concisely and concretely.")
+    if not have_session:
+        head.append("")
+        head.append("Your original session no longer exists, so you are being re-invoked from "
+                    "scratch as the pipeline's '%s' agent%s. Rebuild your context first:"
+                    % (e.get("role"), (" for item " + e["item"]) if e.get("item") else ""))
+        if e.get("prompt_file"):
+            head.append("- Your original kickoff prompt (read it in full): %s" % e["prompt_file"])
+        for art in e.get("artifacts") or []:
+            head.append("- %s" % art)
+    prompt = "\n".join(head) + "\n\n" + msg + "\n"
+    argv = [e["agent"]]
+    if sid:
+        argv += ["--session-id", sid]
+    argv += [x for x in (e.get("args") or [])]
+    script = ('[[ -f ~/.config/zsh/functions.zsh ]] && source ~/.config/zsh/functions.zsh; '
+              '"$@"')
+    env = dict(os.environ)
+    env["PI_AGENT_TIMEOUT"] = os.environ.get("PRD_SV_ASK_TIMEOUT", "900")
+    env.pop(TAG_VAR, None)
+    sys.stderr.write("prd-sv: asking %s agent (%s%s)…\n"
+                     % (e.get("role"), e["agent"], ", session " + sid if have_session else ", fresh re-invocation"))
+    r = subprocess.run(["zsh", "-c", script, "prd-sv-ask"] + argv, input=prompt.encode(),
+                       cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    sys.stdout.write(r.stdout.decode("utf-8", "replace"))
+    if r.returncode == 124:
+        die("agent did not answer within %ss (watchdog)" % env["PI_AGENT_TIMEOUT"], 124)
+    sys.exit(r.returncode)
+
+
+# --------------------------------------------------------------- processes --
+def tagged_pids(tag):
+    if not tag:
+        return []
+    needle = ("%s=%s" % (TAG_VAR, tag)).encode()
+    out = []
+    for p in os.listdir("/proc"):
+        if not p.isdigit():
+            continue
+        try:
+            with open("/proc/%s/environ" % p, "rb") as fh:
+                env = fh.read()
+        except OSError:
+            continue
+        if needle in env.split(b"\0"):
+            out.append(int(p))
+    return out
+
+
+def proc_info(pid):
+    try:
+        with open("/proc/%d/stat" % pid) as fh:
+            raw = fh.read()
+        with open("/proc/%d/cmdline" % pid, "rb") as fh:
+            cmd = fh.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+    except OSError:
+        return None
+    rp = raw.rfind(")")
+    comm = raw[raw.find("(") + 1: rp]
+    f = raw[rp + 2:].split()
+    hz = os.sysconf("SC_CLK_TCK")
+    try:
+        with open("/proc/uptime") as fh:
+            up = float(fh.read().split()[0])
+        age = up - int(f[19]) / hz
+    except Exception:
+        age = 0.0
+    try:
+        fd0 = os.readlink("/proc/%d/fd/0" % pid)
+    except OSError:
+        fd0 = "?"
+    return {"pid": pid, "ppid": int(f[1]), "state": f[0], "comm": comm, "cmd": cmd or "[%s]" % comm,
+            "cpu": (int(f[11]) + int(f[12])) / hz, "age": age, "stdin": fd0}
+
+
+def tree(tag):
+    procs = [p for p in (proc_info(x) for x in tagged_pids(tag)) if p]
+    ids = {p["pid"] for p in procs}
+    kids = {}
+    for p in procs:
+        kids.setdefault(p["ppid"], []).append(p["pid"])
+    for p in procs:
+        p["root"] = p["ppid"] not in ids
+        p["leaf"] = p["pid"] not in kids
+    # the agent itself = each root plus, under a `timeout` root, its child
+    prot = set()
+    for p in procs:
+        if p["root"]:
+            prot.add(p["pid"])
+            if p["comm"] == "timeout":
+                prot.update(kids.get(p["pid"], []))
+    for p in procs:
+        p["agent"] = p["pid"] in prot
+        d, cur, by = 0, p, {q["pid"]: q for q in procs}
+        while cur["ppid"] in by and d < 50:
+            cur = by[cur["ppid"]]
+            d += 1
+        p["depth"] = d
+    procs.sort(key=lambda p: (p["depth"], p["pid"]))
+    return procs
+
+
+def cmd_procs(a):
+    procs = tree(a.tag)
+    if not procs:
+        print("(no live processes carry tag %s — the agent is not running)" % a.tag)
+        return
+    print("%7s %7s %2s %9s %8s  %s" % ("PID", "PPID", "S", "AGE", "CPU", "COMMAND"))
+    for p in procs:
+        mark = " [agent]" if p["agent"] else ""
+        print("%7d %7d %2s %9s %7.1fs  %s%s%s"
+              % (p["pid"], p["ppid"], p["state"], fmt_dur(p["age"]), p["cpu"],
+                 "  " * p["depth"], oneline(p["cmd"], 150), mark))
+
+
+def cmd_probe(a):
+    now = time.time()
+    reasons, score = [], 0
+    files = list(a.file or [])
+    for sid in a.session or []:
+        files += session_files(sid)
+    mt = [os.path.getmtime(f) for f in files if os.path.exists(f)]
+    idle = (now - max(mt)) if mt else None
+    procs = tree(a.tag)
+    if not procs:
+        print(json.dumps({"status": "gone", "score": 0, "suspicious": False, "reasons": ["no tagged process"]}))
+        return
+    cpu0 = sum(p["cpu"] for p in procs)
+    time.sleep(a.sample)
+    after = [p for p in (proc_info(x["pid"]) for x in procs) if p]
+    cpu_delta = max(0.0, sum(p["cpu"] for p in after) - cpu0)
+    busy = cpu_delta / max(a.sample, 0.1)
+
+    open_call = None
+    for sid in a.session or []:
+        fs = session_files(sid)
+        if fs:
+            calls = [e for e in parse_events(fs[-1]) if e["k"] == "call" and e.get("open")]
+            if calls:
+                c = calls[-1]
+                open_call = {"n": c["n"], "name": c["name"], "args": oneline(c["text"], 300),
+                             "age": int(now - c["t"]) if c.get("t") else None}
+    work = [p for p in procs if not p["agent"]]
+    if idle is not None:
+        if idle >= a.idle_min:
+            score += 30
+            reasons.append("no session/log output for %s" % fmt_dur(idle))
+        if idle >= 3 * a.idle_min:
+            score += 15
+            reasons.append("idle more than 3x the idle threshold")
+    if open_call and (open_call["age"] or 0) >= a.idle_min:
+        score += 15
+        reasons.append("tool call #%d (%s) open for %s: %s"
+                       % (open_call["n"], open_call["name"], fmt_dur(open_call["age"]), oneline(open_call["args"], 120)))
+    inter = [p for p in work if INTERACTIVE_RE.search(p["cmd"]) and p["age"] >= min(a.idle_min, 120)]
+    serv = [p for p in work if SERVER_RE.search(p["cmd"]) and p["age"] >= a.idle_min and p not in inter]
+    if inter:
+        score += 40
+        reasons.append("interactive/terminal program running %s: pid %d `%s`"
+                       % (fmt_dur(inter[0]["age"]), inter[0]["pid"], oneline(inter[0]["cmd"], 100)))
+    if serv:
+        score += 25
+        reasons.append("foreground server/watcher running %s: pid %d `%s`"
+                       % (fmt_dur(serv[0]["age"]), serv[0]["pid"], oneline(serv[0]["cmd"], 100)))
+    if busy < 0.02:
+        score += 15
+        reasons.append("process tree is using no CPU")
+    elif busy > 0.5:
+        score -= 25
+        reasons.append("process tree is busy (%.0f%% CPU) — probably real work" % (busy * 100))
+    if not work and idle is not None and idle >= 2 * a.idle_min:
+        score += 20
+        reasons.append("agent has no subprocess and is silent — stalled model/API stream?")
+    oldest = max([p["age"] for p in work], default=0)
+    if work and oldest >= 6 * a.idle_min and busy < 0.02:
+        score += 15
+        reasons.append("subprocess alive %s with no CPU" % fmt_dur(oldest))
+    sig = "%s|%s" % (open_call["n"] if open_call else "-", ",".join(str(p["pid"]) for p in work if p["leaf"]))
+    print(json.dumps({
+        "status": "running", "score": score, "suspicious": score >= a.threshold,
+        "idle_s": None if idle is None else int(idle), "cpu_frac": round(busy, 3),
+        "reasons": reasons, "open_call": open_call, "signature": sig,
+        "procs": [{"pid": p["pid"], "ppid": p["ppid"], "agent": p["agent"], "state": p["state"],
+                   "age_s": int(p["age"]), "stdin": p["stdin"], "cmd": oneline(p["cmd"], 200)} for p in procs],
+    }))
+
+
+def cmd_reap(a):
+    procs = tree(a.tag)
+    by = {p["pid"]: p for p in procs}
+    if a.pids:
+        want = []
+        for x in a.pids.split(","):
+            x = x.strip()
+            if not x.isdigit():
+                continue
+            p = by.get(int(x))
+            if not p:
+                sys.stderr.write("prd-sv: pid %s is not part of agent %s — refused\n" % (x, a.tag))
+                continue
+            if a.nudge and p["agent"]:
+                sys.stderr.write("prd-sv: pid %s is the agent itself — refused (use a restart)\n" % x)
+                continue
+            want.append(p)
+        # take their descendants along, deepest first
+        targets = {p["pid"] for p in want}
+        grew = True
+        while grew:
+            grew = False
+            for p in procs:
+                if p["ppid"] in targets and p["pid"] not in targets:
+                    targets.add(p["pid"])
+                    grew = True
+        victims = [p for p in procs if p["pid"] in targets]
+    else:
+        victims = procs
+    victims.sort(key=lambda p: -p["depth"])
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        alive = False
+        for p in victims:
+            try:
+                os.kill(p["pid"], sig)
+                alive = True
+            except OSError:
+                pass
+        if not alive:
+            break
+        deadline = time.time() + a.grace
+        while time.time() < deadline and any(os.path.exists("/proc/%d" % p["pid"]) for p in victims):
+            time.sleep(0.2)
+    for p in victims:
+        print("killed %d %s" % (p["pid"], oneline(p["cmd"], 120)))
+    sys.exit(0 if victims else 1)
+
+
+def cmd_caps(a):
+    def zsh(snippet):
+        try:
+            r = subprocess.run(["zsh", "-c", "[[ -f ~/.config/zsh/functions.zsh ]] && source ~/.config/zsh/functions.zsh; " + snippet],
+                               capture_output=True, timeout=30)
+            return re.sub(r"\x1b\[[0-9;]*m", "", r.stdout.decode("utf-8", "replace")).strip()
+        except Exception:
+            return ""
+    print("== agent wrappers a retry may be assigned to (decision.agent) ==")
+    print(os.environ.get("PRD_SV_AGENT_POOL", "(pool not exported)"))
+    print("\n== MCP servers (decision.grants.mcp_servers; resolved with `mcpp`) ==")
+    print(zsh("(( $+functions[mcpp] )) && mcpp --list 2>/dev/null") or "(mcpp not available: MCP servers cannot be granted)")
+    print("\n== skills (decision.grants.skills; resolved with `skilldozer`) ==")
+    print(zsh("(( $+commands[skilldozer] )) && skilldozer --list 2>/dev/null") or "(skilldozer not available: skills cannot be granted)")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="prd-sv", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("transcript")
+    p.add_argument("session")
+    p.add_argument("--last", type=int, default=60)
+    p.add_argument("--calls", action="store_true")
+    p.add_argument("--errors", action="store_true")
+    p.add_argument("--stats", action="store_true")
+    p.add_argument("--think", action="store_true")
+    p.add_argument("--grep")
+    p.add_argument("--full", action="store_true")
+    p.add_argument("--width", type=int, default=240)
+    p.set_defaults(fn=cmd_transcript)
+    p = sub.add_parser("agents")
+    p.set_defaults(fn=cmd_agents)
+    p = sub.add_parser("ask")
+    p.add_argument("role", choices=["impl", "research", "breakdown", "delta"])
+    p.add_argument("item")
+    p.add_argument("message")
+    p.add_argument("--allow-edits", action="store_true")
+    p.set_defaults(fn=cmd_ask)
+    p = sub.add_parser("procs")
+    p.add_argument("tag")
+    p.set_defaults(fn=cmd_procs)
+    p = sub.add_parser("probe")
+    p.add_argument("--tag", required=True)
+    p.add_argument("--session", action="append")
+    p.add_argument("--file", action="append")
+    p.add_argument("--idle-min", type=float, default=240)
+    p.add_argument("--threshold", type=int, default=50)
+    p.add_argument("--sample", type=float, default=3.0)
+    p.set_defaults(fn=cmd_probe)
+    p = sub.add_parser("reap")
+    p.add_argument("tag")
+    p.add_argument("--pids")
+    p.add_argument("--nudge", action="store_true")
+    p.add_argument("--grace", type=float, default=5.0)
+    p.set_defaults(fn=cmd_reap)
+    p = sub.add_parser("caps")
+    p.set_defaults(fn=cmd_caps)
+    a = ap.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BrokenPipeError:
+        pass

@@ -1,5 +1,181 @@
 #!/usr/bin/env zsh
 
+# --- Help ---
+# Handled before ANYTHING else (nested guard, temp-file sweep, sourcing the
+# user's zsh config) so `--help` is instant and side-effect free everywhere.
+# The full manual is run-prd.1 next to this script (resolved through symlinks).
+# MAINTAINERS: a new flag or env var must be added to usage() AND run-prd.1.
+PRD_MANPAGE="${0:A:h}/run-prd.1"
+
+usage() {
+    cat <<'__PRD_USAGE__'
+run-prd.sh - PRD -> task breakdown -> research -> implement -> validate -> bug hunt
+
+USAGE
+  run-prd.sh [options]             run / resume the pipeline (aliases: prd, prdc)
+  run-prd.sh task [tsk args...]    run tsk on the active tasks.json (bugfix first)
+  run-prd.sh status [tsk args...]  same as `task`  (use `task status` for a summary)
+  run-prd.sh -h | --help | help    this reference
+  run-prd.sh --manual | man        full manual (man page: every behaviour + caveat)
+
+  Run from the project root (the directory holding PRD.md and .git).
+  Long options take `--opt=VAL` or `--opt VAL`. Parsing STOPS at the first
+  non-option word; it and everything after it are silently ignored.
+  Every option has an env-var equivalent (shown in [brackets]); options win.
+  Boolean env vars are on only when set to exactly `true`.
+
+GRANULARITY
+  -s, --scope=LEVEL      phase | milestone | task | subtask    [SCOPE=subtask]
+                         size of one work item = one PRP + one implementation
+                         run + one commit. Invalid value -> exit 1.
+
+START POSITION  (only has an effect together with --focus-only)
+  -p, --phase=N          start phase       (number in the ID: P2 -> 2)   [1]
+  -m, --milestone=N      start milestone                                  [1]
+  -t, --task=N           start task                                       [1]
+  -u, --subtask=N        start subtask                                    [1]
+      --focus-only       skip prefix closure: start at -p/-m/-t/-u (or, if none
+                         given, at `tsk next`) and leave unfinished items before
+                         it alone. Default: walk from P1 and close every
+                         unfinished item before advancing.     [FOCUS_ONLY]
+
+MODES
+  -v, --validate         skip breakdown + implementation; run validation + fixer,
+                         then the bug hunt. Needs an existing tasks.json.
+                                                               [ONLY_VALIDATE]
+      --bug-hunt         run only the bug hunt (+ bug-fix sub-run if bugs are
+                         found). Beats --validate.             [ONLY_BUG_HUNT]
+      --dry-reconcile    list unfinished items a run would close, then exit 0.
+                         Runs AFTER session resolution/breakdown, so it can
+                         create a session or a breakdown first. [DRY_RECONCILE]
+      --skip-bug-finding no bug hunt. WARNING: also enables direct-session mode
+                         (an existing $PLAN_DIR is used AS the session dir); with
+                         the default PLAN_DIR=plan this is broken. Use only as
+                         PLAN_DIR=plan/NNN_hash run-prd.sh --skip-bug-finding
+                                                            [SKIP_BUG_FINDING]
+
+SESSIONS  (plan/NNN_hash/ - one per PRD version)
+      --session=N        use session N (3 -> plan/003_*) instead of latest;
+                         skips PRD-change detection.          [TARGET_SESSION]
+      --single-session   don't auto-start a queued delta session.
+      --no-auto-flow     (same)                               [SINGLE_SESSION]
+      --accept-prd-changes
+                         PRD edits are already implemented: refresh the
+                         baseline snapshot, no delta. Exits 0 if the session
+                         is complete.                     [ACCEPT_PRD_CHANGES]
+      --adopt-prd        first run on an already-built codebase: stub one
+                         Complete task, skip breakdown + implementation, then
+                         validate + bug hunt. Needs PRD_FILE. [ADOPT_PRD]
+      --plan=FILE        standalone plan instead of PRD.md (no baseline PRD;
+                         new plan versions are used as-is, not diffed).
+                         Remembered for later runs.               [PLAN_FILE]
+
+FAILURE HANDLING  (see the manual: FAILURE SUPERVISOR)
+      --no-supervisor    no supervisor: a failed item stays Failed (old behaviour)
+                                                         [SUPERVISOR=true]
+      --no-hang-monitor  no periodic hang checks          [HANG_MONITOR=true]
+      --halt-on-escalate stop the whole run on any escalation
+                                          [SUPERVISOR_HALT_ON_ESCALATE=false]
+                         Escalations always write <item>/supervisor/ESCALATION.md
+                         and ping Mattermost when MATTERMOST_WEBHOOK_URL is set.
+
+PERFORMANCE / DISPLAY
+  -r, --parallel-research
+                         research the next RESEARCH_DEPTH items in the
+                         background while implementing.   [PARALLEL_RESEARCH]
+      --tmux-panes       force live agent viewer panes on
+      --no-tmux-panes    disable them   [PRD_TMUX_PANES=auto|on|off; auto = on in tmux]
+
+AGENTS  (single-word wrapper functions from ~/.config/zsh/functions.zsh)
+  AGENT=piz              research/PRP writing, task integration, cleanup
+  BREAKDOWN_AGENT=pioa   task breakdown (--thinking xhigh) + delta PRD
+  IMPL_AGENT=pizf        implementation, verify re-prompt, post-validation fixer
+  VALIDATION_AGENT=pizr  final validation
+  BUG_FINDER_AGENT=pizr  bug hunt + verdict nudges
+  CLASSIFIER_AGENT=pizc  COSMETIC/SUBSTANTIVE check of staged PRD edits
+  SUPERVISOR_AGENT=pizr  failure supervisor + hang triage (idle until needed)
+  SUPERVISOR_AGENT_POOL  wrappers a retry may be moved to [IMPL AGENT VALIDATION BUG_FINDER]
+  FORCE_AGENT            deprecated, unused
+
+PATHS
+  PRD_FILE=PRD.md        the PRD (replaced by --plan)
+  PLAN_DIR=plan          session root (also used by `task`)
+  TASKS_FILE=tasks.json  default = the session's own; any other value is literal
+  STANDALONE_PLAN=false  set by --plan
+  PRD_INCLUDE_MAX_DEPTH=10   max @include nesting
+
+LIMITS  (seconds / counts)
+  PI_AGENT_TIMEOUT=3600  per-agent watchdog (read by the wrappers; 0 = off)
+  PI_AGENT_KILL_AFTER=30 SIGTERM -> SIGKILL grace (wrappers)
+  VALIDATION_TIMEOUT=7200    watchdog for validation
+  FIX_TIMEOUT=14400      watchdog for the fixer
+  RESEARCH_DEPTH=2       items researched ahead with -r
+  RESEARCH_TIMEOUT=1800  max wait for a background PRP
+  ISSUE_RETRY_MAX=3      re-research attempts after an agent "issue"
+  ISSUE_STREAK_MAX=3     consecutive unimplementable items -> HALT
+  IMPL_TIMEOUT=14400     hard limit for one implementation run (3600 when the
+                         hang monitor or supervisor is off; PI_AGENT_TIMEOUT wins)
+  HANG_CHECK_INTERVAL=600  hang check period;  HANG_IDLE_MIN=240 silence that counts
+  HANG_SCORE_MIN=50      suspicion score that wakes the supervisor
+  HANG_RESTART_MAX=2     hang restarts per agent run;  HANG_TRIAGE_TIMEOUT=900
+  SUPERVISOR_MAX_ROUNDS=3    interventions per item before escalating
+  SUPERVISOR_TIMEOUT=2700    one diagnosis;  SUPERVISOR_REBREAKDOWN_MAX=2 per session
+  SUPERVISOR_PRP_MAX_DIFF=80 changed PRP lines a "minor" amendment may have
+  TRANSIENT_RETRY_MAX=6  launch failures before the supervisor takes over
+  QUARANTINE_FAILED=true set a failed item's partial work aside (git ref)
+  COMMIT_RETRY_MAX=5     stagecoach retries;  COMMIT_RETRY_DELAY=10 (doubles, max 120)
+  BUGFIX_SCOPE=subtask   scope for bug-fix sub-runs
+
+INTERACTIVE PROMPTS
+  PRD changed + session incomplete:  1 integrate | 2 finish, then delta | 3 ignore
+  Session complete + PRD unchanged:  "Start bug hunt / validation? [Y/n]"
+                                     only y/Y continues; Enter = no.
+
+CTRL+C   once: finish current item, exit 0.   twice: kill now, exit 130.
+EXIT     0 done/nothing to do · 1 error or HALT · 124 validation watchdog · 130 forced
+
+EXAMPLES
+  prd                                   resume / run everything
+  prd -r -s task                        per-task items, background research
+  prd --focus-only -p 2 -m 1 -t 3       start at P2.M1.T3, ignore earlier gaps
+  prd -v                                re-validate (then bug hunt)
+  prd --bug-hunt                        only hunt (and fix) bugs
+  prd --accept-prd-changes              PRD edit documents finished work
+  prd task status                       progress summary
+  prd task next-failed --retry          reset next Failed item, then run `prd`
+  IMPL_AGENT=pizr FIX_TIMEOUT=21600 prd per-run overrides
+
+Full manual: run-prd.sh --manual   (or: man -l <dir of run-prd.sh>/run-prd.1)
+__PRD_USAGE__
+}
+
+usage_hint() {
+    print -u2 "Usage: run-prd.sh [options] | task [tsk args] | --help | --manual"
+    print -u2 "Run 'run-prd.sh --help' for every option and environment variable."
+}
+
+if [[ "$1" != task && "$1" != status ]]; then
+    case "$1" in
+        help) set -- --help ;;
+        man)  set -- --manual ;;
+    esac
+    if (( ${@[(Ie)--manual]} )); then
+        if [[ -f "$PRD_MANPAGE" ]] && (( $+commands[man] )); then
+            exec man -l "$PRD_MANPAGE"
+        fi
+        print -u2 "Manual page not found at $PRD_MANPAGE (or man not installed); showing --help."
+        set -- --help
+    fi
+    if (( ${@[(Ie)--help]} || ${@[(Ie)-h]} )); then
+        if [[ -t 1 ]] && (( $+commands[less] )); then
+            usage | less -FRX
+        else
+            usage
+        fi
+        exit 0
+    fi
+fi
+
 # --- 0. Nested Execution Guard ---
 # Prevent agents from accidentally running this script during implementation
 # Use a separate variable for nesting detection that can't be bypassed
@@ -14,6 +190,14 @@ if [[ -n "$PRP_PIPELINE_RUNNING" ]]; then
 fi
 # Export for nesting detection - but DON'T export SKIP_BUG_FINDING (it's only for legitimate recursive calls)
 export PRP_PIPELINE_RUNNING=$$
+# Original argv, for re-exec from inside functions (see prd_reexec).
+typeset -a PRD_ORIG_ARGS; PRD_ORIG_ARGS=("$@")
+# Absolute path of this script. Needed because inside a zsh function $0 is the
+# FUNCTION's name (FUNCTION_ARGZERO), so `exec "$0"` there would fail.
+PRD_SELF="${0:A}"
+# Whether the USER set PI_AGENT_TIMEOUT (functions.zsh defaults it right below,
+# after which "explicitly chosen" and "default" are indistinguishable).
+_PRD_USER_PI_TIMEOUT="${PI_AGENT_TIMEOUT-}"
 
 # Sweep stale prompt temp files from prior runs that were hard-killed
 # (SIGTERM/SIGKILL/power loss) before run_with_retry_stdin/run_agent_stdin
@@ -178,16 +362,18 @@ while getopts "s:p:m:t:u:rv-:" opt; do
         no-auto-flow)   SINGLE_SESSION=true ;;
         accept-prd-changes) ACCEPT_PRD_CHANGES=true ;;
         adopt-prd)        ADOPT_PRD=true ;;
+        no-supervisor)    SUPERVISOR=false ;;
+        no-hang-monitor)  HANG_MONITOR=false ;;
+        halt-on-escalate) SUPERVISOR_HALT_ON_ESCALATE=true ;;
         tmux-panes)       PRD_TMUX_PANES=on ;;
         no-tmux-panes)    PRD_TMUX_PANES=off ;;
         session)        TARGET_SESSION="${@[$OPTIND]}"; OPTIND=$(( OPTIND + 1 )) ;;
         session=*)      TARGET_SESSION="${OPTARG#*=}" ;;
         plan)           PLAN_FILE="${@[$OPTIND]}"; OPTIND=$(( OPTIND + 1 )) ;;
         plan=*)         PLAN_FILE="${OPTARG#*=}" ;;
-        *) print "Usage: $0 [--scope=...] [--phase=N] [--milestone=N] [--task=N] [--subtask=N] [--parallel-research] [--focus-only] [--dry-reconcile] [--validate] [--bug-hunt] [--skip-bug-finding] [--single-session] [--session=N] [--plan=FILE] [--accept-prd-changes] [--adopt-prd] [--tmux-panes|--no-tmux-panes]"; exit 1 ;;
+        *) print -u2 "run-prd.sh: unknown option --${OPTARG%%=*}"; usage_hint; exit 1 ;;
       esac ;;
-    *) print "Usage: $0 [-s phase|milestone|task|subtask] [-p N] [-m N] [-t N] [-u N] [-r] [-v]
-   Or: $0 [--scope=...] [--phase=N] [--milestone=N] [--task=N] [--subtask=N] [--parallel-research] [--focus-only] [--dry-reconcile] [--validate] [--bug-hunt] [--skip-bug-finding] [--single-session] [--session=N] [--plan=FILE] [--accept-prd-changes] [--adopt-prd] [--tmux-panes|--no-tmux-panes]"; exit 1 ;;
+    *) usage_hint; exit 1 ;;  # zsh getopts already printed "bad option" / missing value
   esac
 done
 
@@ -202,15 +388,15 @@ esac
 #   piz  = pi + z.ai, print mode, default model glm-5.2 (override via PI_MODEL)
 #   pizt = forced glm-5-turbo (faster; use for implementation via IMPL_AGENT)
 AGENT="${AGENT:-piz}"
-# Task breakdown on OpenAI GPT-6.2 Astra (TEMPORARY / NOT YET DEFAULT).
-# pioa (CLI-flag-only wrapper in ~/.config/zsh/functions.zsh; nothing is
-# persisted to pi settings, so a bare `pi` never inherits it) is verified
-# mechanically working via the `openai` provider, but the account currently
-# has $0 platform API credits, and the ChatGPT-sub `openai-codex` path rejects
-# these models on this account ("not supported when using Codex with a
-# ChatGPT account"). Flip the default to pioa (or run BREAKDOWN_AGENT=pioa)
-# once platform billing is sorted: https://platform.openai.com/settings/billing
-BREAKDOWN_AGENT="${BREAKDOWN_AGENT:-pizr}"
+# Task breakdown on OpenAI GPT-6.2 Astra via pioa (ChatGPT subscription,
+# usage deliberately limited to interactive planning (poai) + this breakdown
+# stage). pioa is CLI-flag-only (~/.config/zsh/functions.zsh) — nothing is
+# persisted to pi settings, so a bare `pi` never inherits it. The breakdown
+# call site passes --thinking xhigh explicitly (pi clamps unsupported
+# levels). When the sub lapses: BREAKDOWN_AGENT=pizr prd ... (or restore pizr
+# here). If auth goes stale (bogus billing/model errors), re-login:
+# pi auth (openai) log out/in again.
+BREAKDOWN_AGENT="${BREAKDOWN_AGENT:-pioa}"
 # Implementation agent: WRITES CODE - the per-task/subtask PRP-execute step, plus
 # the post-validation Fix step. Defaults to pizt = glm-5-turbo (faster codegen).
 # To run implementation on the same model as planning: IMPL_AGENT=$AGENT ...
@@ -260,6 +446,53 @@ CURRENT_PROCESSING_STATUS=""  # The status to apply to current item after restor
 # run_item_and_check below, and check_dependencies_satisfied.
 ISSUE_STREAK=0
 ISSUE_STREAK_MAX="${ISSUE_STREAK_MAX:-3}"
+
+# --- Failure supervisor, hang monitor, quarantine (see the big block above
+# execute_item for the full story) ---
+# SUPERVISOR: a strong agent that is NOT running during normal operation. It is
+# woken only when an item fails (or the hang monitor suspects a stuck agent),
+# diagnoses the failure and picks a remedy; anything it cannot safely fix is
+# escalated to a human (Mattermost ping if MATTERMOST_WEBHOOK_URL is a URL).
+SUPERVISOR="${SUPERVISOR:-true}"
+SUPERVISOR_AGENT="${SUPERVISOR_AGENT:-pizr}"
+SUPERVISOR_MAX_ROUNDS="${SUPERVISOR_MAX_ROUNDS:-3}"      # supervisor interventions per item per run
+SUPERVISOR_TIMEOUT="${SUPERVISOR_TIMEOUT:-2700}"         # watchdog for one diagnosis
+SUPERVISOR_REBREAKDOWN_MAX="${SUPERVISOR_REBREAKDOWN_MAX:-2}"  # re-breakdowns per session
+SUPERVISOR_PRP_MAX_DIFF="${SUPERVISOR_PRP_MAX_DIFF:-80}" # changed PRP lines still "minor/procedural"
+SUPERVISOR_HALT_ON_ESCALATE="${SUPERVISOR_HALT_ON_ESCALATE:-false}"
+# Wrappers a supervisor may hand a retry to (space-separated function names).
+SUPERVISOR_AGENT_POOL="${SUPERVISOR_AGENT_POOL:-}"
+# Set a failed item's partial work aside (a git ref) instead of leaving it in
+# the working tree for every later agent to trip over / accidentally commit.
+QUARANTINE_FAILED="${QUARANTINE_FAILED:-true}"
+# HANG MONITOR: every HANG_CHECK_INTERVAL seconds, cheap deterministic checks
+# (silence, open tool call, process tree, CPU) score how likely a running agent
+# is stuck; only a suspicious score wakes the supervisor to judge it.
+HANG_MONITOR="${HANG_MONITOR:-true}"
+HANG_CHECK_INTERVAL="${HANG_CHECK_INTERVAL:-600}"
+HANG_IDLE_MIN="${HANG_IDLE_MIN:-240}"
+HANG_SCORE_MIN="${HANG_SCORE_MIN:-50}"
+HANG_RESTART_MAX="${HANG_RESTART_MAX:-2}"
+HANG_TRIAGE_TIMEOUT="${HANG_TRIAGE_TIMEOUT:-900}"
+PRD_SV="${0:A:h}/prd-sv"
+if [[ ! -x "$PRD_SV" ]] || ! (( $+commands[python3] )); then
+    [[ "$HANG_MONITOR" == "true" ]] && print -P "%F{yellow}[WARN]%f prd-sv helper not found next to run-prd.sh (or no python3) — hang monitor disabled."
+    HANG_MONITOR=false
+fi
+# Hard ceiling for ONE implementation run. With liveness judged by the hang
+# monitor + supervisor, the blunt wall-clock watchdog only has to be a backstop,
+# so it gets room (4h) instead of killing agents that are simply still working.
+# An explicit PI_AGENT_TIMEOUT from the user still wins; with the monitor or
+# the supervisor off, the old 1h default stays.
+if [[ -z "${IMPL_TIMEOUT:-}" ]]; then
+    if [[ -n "$_PRD_USER_PI_TIMEOUT" ]]; then
+        IMPL_TIMEOUT="$_PRD_USER_PI_TIMEOUT"
+    elif [[ "$HANG_MONITOR" == "true" && "$SUPERVISOR" == "true" ]]; then
+        IMPL_TIMEOUT=14400
+    else
+        IMPL_TIMEOUT="${PI_AGENT_TIMEOUT:-3600}"
+    fi
+fi
 
 # --- Deterministic task-ID canonicalization ---
 #
@@ -484,7 +717,15 @@ restore_tasks_json() {
     # supervisor (e.g. after start_background_research reset RESEARCH_DIRNAMES,
     # or when the supervisor PID check raced). Snapshot-from-working-tree is
     # authoritative: it captures exactly what the supervisor wrote.
-    local _snap_researching="" _snap_ready=""
+    local _snap_researching="" _snap_ready="" _snap_failed=""
+    # Failed is a terminal ORCHESTRATOR status too. It is never committed on
+    # its own, so without this the next item's restore-from-HEAD silently put
+    # a failed item back to Planned/Implementing: dependents saw a "pending"
+    # producer instead of a failed one, and the end-of-loop HALT gate found no
+    # Failed items and let validation run on top of the failure.
+    if [[ -f "$TASKS_FILE" ]] && jq empty "$TASKS_FILE" 2>/dev/null; then
+        _snap_failed=$(jq -r '.. | objects | select(.status? == "Failed") | .id // empty' "$TASKS_FILE" 2>/dev/null)
+    fi
     if [[ "$PARALLEL_RESEARCH" == "true" && -f "$TASKS_FILE" ]] && jq empty "$TASKS_FILE" 2>/dev/null; then
         _snap_researching=$(jq -r '.. | objects | select(.status? == "Researching") | .id // empty' "$TASKS_FILE" 2>/dev/null)
         _snap_ready=$(jq -r '.. | objects | select(.status? == "Ready") | .id // empty' "$TASKS_FILE" 2>/dev/null)
@@ -512,6 +753,14 @@ restore_tasks_json() {
     # safeguard existed can restore non-canonical IDs from HEAD; renumber now
     # so steps 3-4 (and the caller) address items by canonical ID.
     canonicalize_task_ids "$TASKS_FILE" "$SESSION_DIR" quiet
+
+    # Step 2.75: Re-apply Failed statuses of OTHER items (see Step 0).
+    local _fid
+    for _fid in ${(f)_snap_failed}; do
+        [[ -z "$_fid" || "$_fid" == "$CURRENT_PROCESSING_ID" ]] && continue
+        [[ "$(jq -r --arg i "$_fid" '[.. | objects | select(.id? == $i) | .status][0] // ""' "$TASKS_FILE" 2>/dev/null)" == "Failed" ]] && continue
+        tsk -f "$TASKS_FILE" update "$_fid" Failed >/dev/null 2>&1 || true
+    done
 
     # Step 3: Re-apply current processing task's status
     if [[ -n "$CURRENT_PROCESSING_ID" && -n "$status_for_current" ]]; then
@@ -4345,6 +4594,7 @@ The previous PRP defines what will exist when your item begins implementation.
 
         # Pin a deterministic session id per item so the retry below resumes THIS item.
         local research_sid="prd-research-$(basename "$cdir")"
+        agent_register research "$cid" "$AGENT" "$research_sid" research "$PRP_CREATE_PROMPT" "Create a PRP for $(get_scope_name) $cid of the PRD (background research). PRP file: $cdir/PRP.md. Research files: $cdir/research/. Item title, description and PRD selectors: see $cid in $TASKS_FILE."
         PRD_PANE_LABEL="research $cid" PRD_PANE_SESSION="$research_sid" run_agent_stdin "$PRP_CREATE_PROMPT Create a PRP for $(get_scope_name) $cid of the PRD.
 
 CRITICAL OUTPUT PATHS (use these EXACT paths):
@@ -4609,17 +4859,41 @@ get_next_item() {
 # which handle_item_result counts toward the halt streak (a run that keeps
 # hitting blocked items is failing to make progress for one systematic reason).
 # Usage: check_dependencies_satisfied <id>
+# Effective dependencies of an item = its own declared dependencies PLUS those
+# of everything beneath it, minus references into its own subtree. The breakdown
+# only declares dependencies on SUBTASKS, so at task/milestone/phase scope the
+# item itself has none — without this roll-up the gate was a no-op at every
+# scope above subtask and a task would be implemented on top of a failed one.
+# (tsk cascades Complete down to children, so subtask-level dep ids resolve
+# correctly at coarser scopes.)
+item_effective_deps() {
+    jq -r --arg iid "$1" '
+      ([.. | objects | select(.id? == $iid)][0] // {}) as $it
+      | [$it | .. | objects | select(.id?) | .id] as $own
+      | [$it | .. | objects | (.dependencies? // [])[]]
+      | unique | map(select(IN($own[]) | not)) | .[]' "$TASKS_FILE" 2>/dev/null
+}
+
+# Status of a dependency as the gate should see it: "Failed" if the item OR
+# any ancestor is Failed (at task scope a failed task's subtasks stay Planned),
+# else its own status ("missing" if it does not exist).
+item_gate_status() {
+    jq -r --arg did "$1" '
+      if ([.. | objects | select(.status? == "Failed") | .. | objects | .id? // empty] | index($did)) then "Failed"
+      else ([.. | objects | select(.id? == $did) | .status // "missing"][0] // "missing") end' "$TASKS_FILE" 2>/dev/null
+}
+
 check_dependencies_satisfied() {
     local id=$1
     local deps
-    deps=$(jq -r --arg iid "$id" '.. | objects | select(.id? == $iid) | (.dependencies // [])[]' "$TASKS_FILE" 2>/dev/null)
+    deps=$(item_effective_deps "$id")
     [[ -z "$deps" ]] && return 0   # no declared deps → nothing to gate on
 
     local unsatisfied=""
     local dep dep_status
     for dep in ${(f)deps}; do
         [[ -z "$dep" ]] && continue
-        dep_status=$(jq -r --arg did "$dep" '.. | objects | select(.id? == $did) | .status // empty' "$TASKS_FILE" 2>/dev/null | head -1)
+        dep_status=$(item_gate_status "$dep")
         if [[ "$dep_status" != "Complete" && "$dep_status" != "Completed" ]]; then
             unsatisfied+="${unsatisfied:+ }$dep=${dep_status:-missing}"
         fi
@@ -4643,10 +4917,10 @@ check_dependencies_satisfied() {
 # any unsatisfied dep is Failed/missing.
 dependency_block_is_recoverable() {
     local id=$1 deps recoverable=1 dep st
-    deps=$(jq -r --arg iid "$id" '.. | objects | select(.id? == $iid) | (.dependencies // [])[]' "$TASKS_FILE" 2>/dev/null)
+    deps=$(item_effective_deps "$id")
     [[ -z "$deps" ]] && return 1
     for dep in ${(f)deps}; do
-        st=$(jq -r --arg did "$dep" '.. | objects | select(.id? == $did) | .status // "missing"' "$TASKS_FILE" 2>/dev/null | head -1)
+        st=$(item_gate_status "$dep")
         case "$st" in
             Complete|Completed) ;;              # satisfied
             Failed|missing) recoverable=0 ;;    # genuine, unrecoverable blocker
@@ -4654,6 +4928,1091 @@ dependency_block_is_recoverable() {
         esac
     done
     [[ $recoverable -eq 1 ]]
+}
+
+# ============================================================================
+# Failure supervisor · hang monitor · quarantine
+# ============================================================================
+#
+# THE PROBLEM THIS SOLVES. An item used to fail for good the first time its
+# agent tripped — and most trips are silly: a command that opens an editor or
+# pager, a dev server started in the foreground, a rule that forbids the one
+# tool the job needs, a flaky network, a watchdog firing on an agent that was
+# still working. The item was marked Failed, its half-finished work stayed in
+# the working tree (to be dodged by every later agent and eventually swept into
+# some unrelated item's commit by `git add -A`), and the run marched on.
+#
+# WHAT HAPPENS NOW.
+#   1. HANG MONITOR (while an agent runs). Every HANG_CHECK_INTERVAL seconds a
+#      background loop asks `prd-sv probe` for a deterministic suspicion score:
+#      how long since the session/log last moved, is a tool call still open,
+#      what is in the agent's process tree (editors, pagers, REPLs, watchers,
+#      foreground servers), is anything using CPU. Only a suspicious score
+#      wakes the supervisor, which rules: wait (it is working) · nudge (kill the
+#      stuck subprocess so the tool call returns) · restart (stop the agent and
+#      resume ITS session with an explanation of what hung and what to do
+#      instead) · abort (send the item to full diagnosis). Because liveness is
+#      now judged, the wall-clock watchdog is only a backstop (IMPL_TIMEOUT).
+#   2. FAILURE SUPERVISOR (when an attempt ends without success). A strong agent
+#      ($SUPERVISOR_AGENT) that is otherwise not running is woken with the
+#      evidence and a small toolbox (`prd-sv`: condensed transcripts, process
+#      trees, and `ask` to talk to the failed agent, its research agent or the
+#      breakdown agent in their own sessions/models). It classifies the failure
+#      and writes ONE decision:
+#        retry_same   resume the same agent with guidance (it may make MINOR,
+#                     PROCEDURAL amendments to the PRP — never substantive)
+#        retry_fresh  brief a fresh agent (optionally another wrapper, extra MCP
+#                     servers / skills, a longer time budget)
+#        replan       the PRP is wrong: back to research with feedback
+#        rebreakdown  the task list is wrong: the breakdown agent re-creates the
+#                     affected tasks, then the run restarts on the new tree
+#        escalate     a human is needed: ping Mattermost, write ESCALATION.md
+#      Bounded by SUPERVISOR_MAX_ROUNDS per item; past that it escalates.
+#   3. QUARANTINE. A failed item's partial work is moved out of the working tree
+#      into refs/prd-quarantine/<session>/<item>-<time> (a stash-format commit:
+#      nothing is lost, `git stash apply <ref>` brings it back). Later agents get
+#      a clean tree; a retry of the item is told where the old attempt lives.
+#   4. DEPENDENTS NEVER RUN. The dependency gate already holds every item that
+#      declares a dependency on a non-Complete item; it now also works at
+#      task/milestone/phase scope (item_effective_deps), and on escalation the
+#      supervisor names UNDECLARED dependents, which are recorded as real
+#      dependencies in tasks.json so the same deterministic gate holds them.
+#
+# Everything is file-based and inspectable: <item dir>/supervisor/ holds the
+# attempt logs, decision_N.json, PRP amendments, quarantine refs and
+# ESCALATION.md; <session>/supervisor/hang/<tag>/ holds probes and verdicts;
+# <session>/agents/ is the registry of every agent launched (wrapper, session
+# id, kickoff prompt) that `prd-sv ask` uses to re-reach them.
+# Off switches: --no-supervisor / SUPERVISOR=false, --no-hang-monitor /
+# HANG_MONITOR=false, QUARANTINE_FAILED=false.
+
+# Original stdout, so background monitors can report even when the code that
+# started them runs inside a pipeline or command substitution.
+exec {PRD_TTY_FD}>&1
+
+_plog() { print -P "%F{$1}[$2]%f ${3//\%/%%}" }
+
+supervisor_enabled() {
+    [[ "$SUPERVISOR" == "true" ]] && (( $+functions[$SUPERVISOR_AGENT] || $+commands[$SUPERVISOR_AGENT] ))
+}
+
+_sup_pool() {
+    if [[ -z "$SUPERVISOR_AGENT_POOL" ]]; then
+        local -aU pool; pool=($IMPL_AGENT $AGENT $VALIDATION_AGENT $BUG_FINDER_AGENT)
+        SUPERVISOR_AGENT_POOL="${(j: :)pool}"
+    fi
+    print -r -- "$SUPERVISOR_AGENT_POOL"
+}
+
+# Ping the human. Only when MATTERMOST_WEBHOOK_URL is a real http(s) URL (not
+# empty / a placeholder). Returns 0 only if the webhook accepted the message.
+notify_human() {
+    local url="${MATTERMOST_WEBHOOK_URL:-}" text="$1"
+    [[ "$url" =~ '^https?://[^[:space:]/]+/[^[:space:]]+$' ]] || return 1
+    case "${url:l}" in
+        *example.*|*your-*|*your_*|*changeme*|*xxxx*|*'<'*|*placeholder*) return 1 ;;
+    esac
+    (( $+commands[curl] )) || return 1
+    (( ${#text} > 3800 )) && text="${text[1,3800]}…"
+    local payload
+    payload=$(jq -n --arg t "$text" '{text: $t, username: "prd-pipeline"}') || return 1
+    curl -fsS -m 20 --retry 2 -H 'Content-Type: application/json' -d "$payload" "$url" >/dev/null 2>&1
+}
+
+# --- Agent registry ---------------------------------------------------------
+# Record who was launched for what, so the supervisor can reach the same agent
+# again later — same wrapper (= same harness + model), same session if it still
+# exists, and its kickoff prompt on disk if it does not. The static prompt
+# template is stored once per role; the per-item file holds only the item part.
+# Also reserves the process tag for the launch that follows (PRD_GUARD_TAG).
+# Usage: agent_register <role> <item|""> <agent> <session|""> <template-name|"">
+#                       <template-text|""> <item-prompt|""> [extra agent args...]
+agent_register() {
+    local role=$1 item=$2 agent=$3 sid=$4 tname=$5 ttext=$6 prompt=$7
+    shift 7
+    PRD_GUARD_TAG=""
+    [[ -n "$SESSION_DIR" && -d "$SESSION_DIR" ]] || return 0
+    local dir="$SESSION_DIR/agents" key="${item//./}"
+    [[ -z "$key" ]] && key="session"
+    mkdir -p "$dir" 2>/dev/null || return 0
+    local pf="" tf=""
+    if [[ -n "$tname" && -n "$ttext" ]]; then
+        tf="$dir/_template-$tname.md"
+        [[ -f "$tf" && "$(<"$tf")" == "$ttext" ]] || print -r -- "$ttext" > "$tf"
+    fi
+    # An empty prompt (a resume / re-prompt) keeps the original kickoff file.
+    pf="$dir/$role-$key.prompt.md"
+    [[ -n "$prompt" ]] && print -r -- "$prompt" > "$pf"
+    [[ -f "$pf" ]] || pf=""
+    local -a arts
+    case $role in
+        breakdown|delta)
+            arts=("PRD as broken down: ${SESSION_DIR:A}/prd_snapshot.md"
+                  "Your architecture research: ${SESSION_DIR:A}/architecture/"
+                  "The task list you produced: ${TASKS_FILE:A}")
+            [[ -f "$SESSION_DIR/delta_prd.md" ]] && arts+=("Delta PRD: ${SESSION_DIR:A}/delta_prd.md")
+            ;;
+        research|impl)
+            arts=("The item's PRP: ${SESSION_DIR:A}/$key/PRP.md"
+                  "Research notes: ${SESSION_DIR:A}/$key/research/"
+                  "Task tree: ${TASKS_FILE:A}")
+            ;;
+    esac
+    [[ -n "$tf" ]] && arts+=("Static part of your kickoff prompt: ${tf:A}")
+    PRD_GUARD_TAG="$role-$key-$$"
+    jq -n --arg role "$role" --arg item "$item" --arg key "$key" --arg agent "$agent" \
+          --arg session "$sid" --arg tag "$PRD_GUARD_TAG" --arg cwd "$PWD" \
+          --arg pf "${pf:+${pf:A}}" --argjson started "$(date +%s)" \
+          --argjson arts "$(print -rl -- "${arts[@]}" | jq -R . | jq -s .)" \
+          '{role: $role, item: $item, key: $key, agent: $agent, session: $session, tag: $tag,
+            cwd: $cwd, prompt_file: $pf, started: $started, artifacts: $arts,
+            args: $ARGS.positional}' --args "$@" > "$dir/$role-$key.json" 2>/dev/null
+    return 0
+}
+
+# --- Hang monitor -----------------------------------------------------------
+HANG_MON_PID=""
+HANG_DIR=""
+_GUARD_ACTIVE=0
+GUARD_OUTCOME=""     # after _agent_guard_end: "" | restart | abort
+GUARD_NOTE=""        # the supervisor's message for the agent (restart) / reason (abort)
+
+# Ask the supervisor whether a suspicious agent is really stuck.
+# Writes $hdir/verdict_$n.json; returns 0 if a well-formed verdict exists.
+_hang_triage() {
+    local tag=$1 label=$2 sid=$3 hdir=$4 n=$5 probe=$6
+    local vf="${hdir:A}/verdict_$n.json" pf="$hdir/triage_$n.prompt.md"
+    rm -f "$vf"
+    cat > "$pf" <<TRIAGE_EOF
+You are the PIPELINE SUPERVISOR of an autonomous implementation pipeline (run-prd.sh).
+You were woken for ONE question: the hang monitor suspects that the "$label" agent is
+STUCK. Find out what is really happening and rule on it. Do NOT do the agent's task for it
+and do NOT edit any project file. Be quick: a few inspection commands, then the verdict.
+
+EVIDENCE from the deterministic probe (process entries with "agent": true are the agent
+itself; everything else is a subprocess one of its tool calls started):
+$(print -r -- "$probe" | jq . 2>/dev/null || print -r -- "$probe")
+
+INSPECT (read-only):
+  $PRD_SV procs $tag                       the agent's live process tree
+${sid:+  $PRD_SV transcript $sid --last 25      what the agent has been doing (condensed)
+  $PRD_SV transcript $sid --stats         slowest and still-open tool calls
+}  ps / cat /proc/<pid>/... as needed
+
+HOW TO JUDGE (think like the senior engineer who has to ship this on time):
+- A compile, test run, install or download that is using CPU or still producing output is
+  HEALTHY, however long it takes. Killing it only makes the run longer.
+- A tool call sitting in an editor, pager, REPL, interactive prompt (git rebase -i, git
+  commit without -m, a password/confirmation prompt), a watch mode, or a server started
+  in the foreground will NEVER return by itself. That is a hang.
+- An agent with no subprocess that has been silent for a long time is a stalled model/API
+  stream. That is a hang too (restart).
+
+VERDICTS (pick one):
+  wait     it is working. Set recheck_seconds (300-3600) for when to look again.
+  nudge    kill specific stuck SUBPROCESS pids (kill_pids — never an "agent": true pid) so
+           the tool call returns and the agent carries on by itself. Right when the agent
+           will understand from the tool's output (e.g. a server it only needed briefly).
+  restart  stop the agent and resume its SAME session with your "message". Right when it
+           would otherwise walk straight back into the same trap. The message must say
+           exactly what hung, why (e.g. "that command opens an interactive screen"), and
+           the non-interactive way to do it (the flag, GIT_EDITOR=true, CI=1, "vitest run",
+           "timeout 120 <cmd>", "start servers with & and a log file, then poll it", ...).
+  abort    resuming cannot help (the task cannot work in this environment at all). The item
+           then goes to full failure diagnosis.
+
+Write ONLY this JSON, with your file-writing tool, to exactly:
+  $vf
+{"verdict": "wait|nudge|restart|abort", "reason": "one or two sentences",
+ "kill_pids": [], "recheck_seconds": 600, "message": ""}
+TRIAGE_EOF
+    PRD_AGENT_TAG="sup-$tag" PI_AGENT_TIMEOUT="$HANG_TRIAGE_TIMEOUT" \
+        $SUPERVISOR_AGENT --session-id "prd-sup-hang-$tag-$n" < "$pf" > "$hdir/triage_$n.log" 2>&1
+    if ! jq -e '.verdict | IN("wait","nudge","restart","abort")' "$vf" >/dev/null 2>&1; then
+        print -r -- "You did not write a valid verdict. Write the JSON verdict to $vf now (keys: verdict, reason, kill_pids, recheck_seconds, message)." \
+            | PRD_AGENT_TAG="sup-$tag" PI_AGENT_TIMEOUT="$HANG_TRIAGE_TIMEOUT" \
+              $SUPERVISOR_AGENT --session-id "prd-sup-hang-$tag-$n" >> "$hdir/triage_$n.log" 2>&1
+    fi
+    jq -e '.verdict | IN("wait","nudge","restart","abort")' "$vf" >/dev/null 2>&1
+}
+
+_hang_monitor_loop() {
+    local tag=$1 label=$2 sid=$3 logf=$4 hdir=$5
+    unset PRD_AGENT_TAG    # our own children must never look like part of the agent
+    local _sl=""
+    trap '[[ -n "$_sl" ]] && kill $_sl 2>/dev/null; "$PRD_SV" reap "sup-$tag" >/dev/null 2>&1; exit 0' TERM INT HUP
+    local wait_s=$HANG_CHECK_INTERVAL probe sig ok_sig="" verdict pids recheck reason n=0
+    local -i ok_until=0
+    local -a pargs
+    while true; do
+        sleep $wait_s &
+        _sl=$!
+        wait $_sl 2>/dev/null
+        _sl=""
+        wait_s=$HANG_CHECK_INTERVAL
+        pargs=(--tag "$tag" --idle-min "$HANG_IDLE_MIN" --threshold "$HANG_SCORE_MIN")
+        [[ -n "$sid" ]] && pargs+=(--session "$sid")
+        [[ -n "$logf" && -f "$logf" ]] && pargs+=(--file "$logf")
+        probe=$("$PRD_SV" probe "${pargs[@]}" 2>/dev/null) || continue
+        [[ "$(jq -r '.status' <<< "$probe" 2>/dev/null)" == "gone" ]] && exit 0
+        [[ "$(jq -r '.suspicious' <<< "$probe" 2>/dev/null)" == "true" ]] || continue
+        sig=$(jq -r '.signature' <<< "$probe" 2>/dev/null)
+        # A state the supervisor already judged healthy is not re-litigated
+        # until it changes or the recheck it asked for comes due.
+        [[ "$sig" == "$ok_sig" ]] && (( SECONDS < ok_until )) && continue
+        (( n++ ))
+        mkdir -p "$hdir" 2>/dev/null || continue
+        print -r -- "$probe" > "$hdir/probe_$n.json"
+        _plog yellow HANG "$label may be stuck (score $(jq -r '.score' <<< "$probe")): $(jq -r '.reasons | join("; ")' <<< "$probe")"
+        if ! supervisor_enabled; then
+            _plog yellow HANG "No supervisor available to judge it — leaving it to the watchdog. Evidence: $hdir/probe_$n.json"
+            continue
+        fi
+        _plog cyan HANG "Waking the supervisor ($SUPERVISOR_AGENT) to look at $label..."
+        if ! _hang_triage "$tag" "$label" "$sid" "$hdir" "$n" "$probe"; then
+            _plog yellow HANG "Supervisor gave no usable verdict (log: $hdir/triage_$n.log) — leaving $label alone."
+            continue
+        fi
+        verdict=$(jq -r '.verdict' "$hdir/verdict_$n.json")
+        reason=$(jq -r '.reason // ""' "$hdir/verdict_$n.json")
+        case $verdict in
+            wait)
+                recheck=$(jq -r '.recheck_seconds // 600 | floor' "$hdir/verdict_$n.json" 2>/dev/null)
+                [[ "$recheck" == <-> ]] || recheck=600
+                (( recheck < 300 )) && recheck=300
+                (( recheck > 3600 )) && recheck=3600
+                ok_sig="$sig"
+                ok_until=$(( SECONDS + recheck ))
+                _plog green HANG "Supervisor: $label is working — $reason (next look in ≥${recheck}s)"
+                ;;
+            nudge)
+                pids=$(jq -r '[(.kill_pids // [])[] | tostring] | join(",")' "$hdir/verdict_$n.json" 2>/dev/null)
+                _plog cyan HANG "Supervisor: nudging $label — $reason"
+                "$PRD_SV" reap "$tag" --nudge --pids "$pids" 2>&1 | sed 's/^/        /'
+                wait_s=$(( HANG_CHECK_INTERVAL < 180 ? HANG_CHECK_INTERVAL : 180 ))   # confirm it moved on
+                ;;
+            restart)
+                _plog cyan HANG "Supervisor: restarting $label with guidance — $reason"
+                jq -r '.message // ""' "$hdir/verdict_$n.json" > "$hdir/restart_note"
+                [[ -s "$hdir/restart_note" ]] || print -r -- "$reason" > "$hdir/restart_note"
+                "$PRD_SV" reap "$tag" >/dev/null 2>&1
+                exit 0
+                ;;
+            abort)
+                _plog red HANG "Supervisor: aborting $label — $reason"
+                print -r -- "$reason" > "$hdir/abort_note"
+                "$PRD_SV" reap "$tag" >/dev/null 2>&1
+                exit 0
+                ;;
+        esac
+    done
+}
+
+hang_monitor_start() {  # <tag> <label> <session-id|""> <log-file|"">
+    HANG_MON_PID=""
+    HANG_DIR="${SESSION_DIR:-${TMPDIR:-/tmp}}/supervisor/hang/$1"
+    [[ "$HANG_MONITOR" == "true" ]] || return 0
+    ( _hang_monitor_loop "$1" "$2" "$3" "$4" "$HANG_DIR" ) >&$PRD_TTY_FD 2>&1 &
+    HANG_MON_PID=$!
+}
+
+hang_monitor_stop() {
+    [[ -n "$HANG_MON_PID" ]] || return 0
+    kill -TERM "$HANG_MON_PID" 2>/dev/null
+    wait "$HANG_MON_PID" 2>/dev/null
+    HANG_MON_PID=""
+}
+
+# Bracket ONE agent launch: tag its whole process tree (PRD_AGENT_TAG is
+# inherited by everything it spawns, so even reparented orphans stay findable)
+# and watch it for hangs. Non-agent commands (tsk, git, ...) are left alone.
+# Usage: _agent_guard_begin <label> <agent-word> <session-id|""> <log-file|""> [tag]
+_agent_guard_begin() {
+    _GUARD_ACTIVE=0
+    GUARD_OUTCOME=""
+    GUARD_NOTE=""
+    case "$2" in tsk_cmd|tsk|git|stagecoach|"") return 0 ;; esac
+    local tag="${5:-${2//[^A-Za-z0-9_-]/_}-$$-${RANDOM}${RANDOM}}"
+    hang_monitor_start "$tag" "$1" "$3" "$4"    # forked BEFORE the tag is exported
+    export PRD_AGENT_TAG="$tag"
+    _GUARD_ACTIVE=1
+}
+
+# Usage: _agent_guard_end <agent-exit-status>   → sets GUARD_OUTCOME / GUARD_NOTE
+_agent_guard_end() {
+    (( _GUARD_ACTIVE )) || return 0
+    _GUARD_ACTIVE=0
+    hang_monitor_stop
+    if [[ "$1" != 0 && -n "$HANG_DIR" ]]; then
+        local k
+        for k in restart abort; do
+            if [[ -f "$HANG_DIR/${k}_note" ]]; then
+                GUARD_OUTCOME=$k
+                GUARD_NOTE=$(<"$HANG_DIR/${k}_note")
+                mv -f "$HANG_DIR/${k}_note" "$HANG_DIR/${k}_note.$(date +%H%M%S)" 2>/dev/null
+                break
+            fi
+        done
+    fi
+    # A failed agent's leftovers (the test runner / editor / server it was stuck
+    # on) used to live on as orphans that had to be found and killed by hand.
+    if [[ "$1" != 0 && -x "$PRD_SV" ]]; then
+        local reaped
+        reaped=$("$PRD_SV" reap "$PRD_AGENT_TAG" 2>/dev/null)
+        if [[ -n "$reaped" ]]; then
+            _plog yellow REAP "Stopped processes the agent left behind:"
+            print -r -- "$reaped" | sed 's/^/        /'
+        fi
+    fi
+    unset PRD_AGENT_TAG
+}
+
+# Text handed to an agent that is resumed after a hang restart.
+_hang_resume_note() {
+    print -r -- "[PIPELINE SUPERVISOR] Your previous run of this task was STOPPED because it was stuck and would never have finished by itself. What happened and what to do instead:
+
+$1
+
+Resume from the current state of the working tree — inspect it first, do not start over, and do not repeat the command that hung."
+}
+
+# --- Quarantine -------------------------------------------------------------
+typeset -a ITEM_BASE_DIRTY
+QUARANTINE_REF=""
+
+_quarantine_pathspec() {  # sets reply=(pathspec...)
+    local plan_root="${PLAN_DIR%%/*}"
+    [[ "$PLAN_DIR" == /* || -z "$plan_root" ]] && plan_root="$PLAN_DIR"
+    reply=(. ":(exclude)$plan_root")
+    [[ "$TASKS_FILE" != "$plan_root"/* ]] && reply+=(":(exclude,literal)$TASKS_FILE")
+    return 0
+}
+
+# Paths already dirty BEFORE the item started (a human's uncommitted edits, or
+# an earlier failure's leftovers with quarantine off). They are not this item's
+# work and are never quarantined with it.
+_item_baseline_capture() {
+    ITEM_BASE_DIRTY=()
+    git rev-parse --git-dir &>/dev/null || return 0
+    local f
+    local -a reply
+    _quarantine_pathspec
+    while IFS= read -r -d '' f; do
+        ITEM_BASE_DIRTY+=("$f")
+    done < <(git ls-files -z --modified --others --deleted --exclude-standard -- "${reply[@]}" 2>/dev/null)
+    return 0
+}
+
+# Move the failed attempt's changes out of the working tree into a ref.
+# Usage: quarantine_item_work <id> <dirname> <reason>   (0 = something was set aside)
+quarantine_item_work() {
+    QUARANTINE_REF=""
+    [[ "$QUARANTINE_FAILED" == "true" ]] || return 1
+    git rev-parse --git-dir &>/dev/null || return 1
+    local id=$1 dirname=$2 reason=$3 f
+    await_inflight_commit     # the previous item's commit must land first: index == HEAD
+    prd_protect_enforce "pre-quarantine"
+    local -a reply spec
+    _quarantine_pathspec
+    spec=("${reply[@]}")
+    for f in "${(@u)ITEM_BASE_DIRTY}"; do
+        [[ -n "$f" ]] && spec+=(":(exclude,literal)$f")
+    done
+    [[ -n "$(git status --porcelain --untracked-files=all -- "${spec[@]}" 2>/dev/null)" ]] || return 1
+    local before sha ref
+    before=$(git rev-parse -q --verify refs/stash 2>/dev/null)
+    git stash push --include-untracked -q -m "prd-quarantine $id ($reason)" -- "${spec[@]}" 2>/dev/null
+    sha=$(git rev-parse -q --verify refs/stash 2>/dev/null)
+    if [[ -z "$sha" || "$sha" == "$before" ]]; then
+        _plog yellow QUARANTINE "Could not set aside $id's partial work (git stash failed) — it stays in the working tree."
+        return 1
+    fi
+    ref="refs/prd-quarantine/${SESSION_DIR:t}/${id//./}-$(date +%Y%m%d-%H%M%S)"
+    local _q=1 _base="$ref"
+    while git rev-parse -q --verify "$ref" &>/dev/null; do ref="$_base-$(( ++_q ))"; done
+    if git update-ref "$ref" "$sha" 2>/dev/null; then
+        git stash drop -q 2>/dev/null
+    else
+        ref="$sha"      # still reachable as the top stash entry
+    fi
+    mkdir -p "$dirname/supervisor" 2>/dev/null
+    print -r -- "$ref" >> "$dirname/supervisor/quarantine_refs"
+    QUARANTINE_REF="$ref"
+    _plog cyan QUARANTINE "$id's partial work set aside (working tree is clean again): $ref"
+    _plog cyan QUARANTINE "  look: git stash show -p --include-untracked $ref     restore: git stash apply $ref"
+    return 0
+}
+
+# Extra context for a FRESH implementation prompt: where earlier failed work
+# lives, and anything the human wrote for this item after an escalation.
+_item_context_notes() {
+    local d=$1 out=""
+    if [[ -s "$d/supervisor/quarantine_refs" ]]; then
+        out+=$'\n\n'"NOTE - EARLIER ATTEMPT(S) AT THIS ITEM FAILED. Their partial work was set aside and is NOT in the working tree you see. Inspect it with 'git stash show -p --include-untracked <ref>'; reuse it with 'git stash apply <ref>' only if it is actually sound. Refs, oldest first:"$'\n'"$(<"$d/supervisor/quarantine_refs")"
+    fi
+    if [[ -s "$d/supervisor/HUMAN_NOTES.md" ]]; then
+        out+=$'\n\n'"GUIDANCE FROM THE HUMAN OPERATOR for this item (authoritative - it overrides the PRP where they conflict):"$'\n'"$(<"$d/supervisor/HUMAN_NOTES.md")"
+    fi
+    print -r -- "$out"
+}
+
+# --- Failure supervisor -----------------------------------------------------
+ITEM_FAIL_KIND=""       # set by _execute_item_attempt next to every failure exit
+ITEM_FAIL_DETAIL=""
+ITEM_FAIL_LOG=""
+SUP_ACTION=""
+SUP_DECISION_FILE=""
+SUP_PRP_AMENDED=0
+SUP_IMPL_AGENT=""       # overrides for the next attempt, set from a decision
+SUP_IMPL_SESSION=""
+SUP_IMPL_PROMPT=""
+SUP_IMPL_TIMEOUT=""
+typeset -a SUP_IMPL_EXTRA_ARGS
+
+_sup_reset_overrides() {
+    SUP_IMPL_AGENT=""
+    SUP_IMPL_SESSION=""
+    SUP_IMPL_PROMPT=""
+    SUP_IMPL_TIMEOUT=""
+    SUP_IMPL_EXTRA_ARGS=()
+}
+
+# Called by _execute_item_attempt right before a failure exit: remember why,
+# and KEEP the agent's output (it used to be deleted) as evidence.
+# Usage: _item_fail_note <dirname> <kind> <detail> [agent-output-file]
+_item_fail_note() {
+    local dirname=$1
+    ITEM_FAIL_KIND=$2
+    ITEM_FAIL_DETAIL=$3
+    ITEM_FAIL_LOG=""
+    if [[ -n "$4" && -s "$4" ]]; then
+        mkdir -p "$dirname/supervisor" 2>/dev/null
+        ITEM_FAIL_LOG="$dirname/supervisor/attempt-$(date +%Y%m%d-%H%M%S)-$ITEM_FAIL_KIND.log"
+        cp -f "$4" "$ITEM_FAIL_LOG" 2>/dev/null || ITEM_FAIL_LOG=""
+    fi
+    return 0
+}
+
+# Send an item back to research with feedback (the "replan" remedy).
+_item_prepare_replan() {
+    local id=$1 dirname=$2 feedback=$3
+    cat > "$dirname/issue_feedback.md" <<FEEDBACK_EOF
+# Implementation Feedback — the previous PRP did not lead to a working implementation
+
+## Supervisor diagnosis and instructions for the revised PRP
+
+$feedback
+
+## Evidence
+
+- Failure kind: ${ITEM_FAIL_KIND:-unknown} — ${ITEM_FAIL_DETAIL:-n/a}
+- Agent output of the failed attempt: ${ITEM_FAIL_LOG:-(not captured)}
+- The previous PRP is kept at: $dirname/supervisor/PRP.superseded.md
+
+## Instructions
+
+Create a revised PRP that addresses the diagnosis above. Do NOT simply repeat the
+previous approach. If the item is fundamentally impossible, say so plainly.
+FEEDBACK_EOF
+    mkdir -p "$dirname/supervisor" 2>/dev/null
+    [[ -f "$dirname/PRP.md" ]] && mv -f "$dirname/PRP.md" "$dirname/supervisor/PRP.superseded.md"
+    CURRENT_PROCESSING_STATUS="Planned"
+    run_with_retry tsk_cmd update "$id" Planned
+}
+
+_sup_decision_valid() {
+    jq -e '(.action | IN("retry_same","retry_fresh","replan","rebreakdown","escalate"))
+           and (.summary | type == "string")' "$1" >/dev/null 2>&1
+}
+
+# Turn decision.grants into extra agent args / a time budget for the retry.
+_sup_apply_grants() {
+    local df=$1 agent=$2 name cfg line t
+    local -a mcps skills
+    SUP_IMPL_EXTRA_ARGS=()
+    for name in ${(f)"$(jq -r '(.grants.mcp_servers // [])[]' "$df" 2>/dev/null)"}; do
+        [[ "$name" =~ '^[A-Za-z0-9._@-]+$' ]] && mcps+=("$name")
+    done
+    for name in ${(f)"$(jq -r '(.grants.skills // [])[]' "$df" 2>/dev/null)"}; do
+        [[ "$name" =~ '^[A-Za-z0-9._@-]+$' ]] && skills+=("$name")
+    done
+    t=$(jq -r '.grants.timeout_seconds // 0 | floor' "$df" 2>/dev/null)
+    if [[ "$t" == <-> ]] && (( t > 0 )); then
+        (( t > 43200 )) && t=43200
+        SUP_IMPL_TIMEOUT=$t
+        _plog cyan SUPERVISOR "Grant: time budget for the retry = ${t}s"
+    fi
+    if (( ${#mcps} )); then
+        cfg=""
+        (( $+functions[mcpp] )) && cfg=$(mcpp "${mcps[@]}" 2>/dev/null)
+        if [[ -n "$cfg" && -f "$cfg" ]]; then
+            SUP_IMPL_EXTRA_ARGS+=("--mcp-config=$cfg")
+            _plog cyan SUPERVISOR "Grant: MCP servers ${(j:, :)mcps}"
+        else
+            _plog yellow SUPERVISOR "Could not resolve MCP servers (${(j:, :)mcps}) with mcpp — grant skipped."
+        fi
+    fi
+    if (( ${#skills} )); then
+        if [[ "$agent" != cc* ]] && (( $+commands[skilldozer] )); then
+            while IFS= read -r line; do
+                [[ -e "$line" ]] && SUP_IMPL_EXTRA_ARGS+=(--skill "$line")
+            done < <(skilldozer "${skills[@]}" 2>/dev/null)
+            _plog cyan SUPERVISOR "Grant: skills ${(j:, :)skills}"
+        else
+            _plog yellow SUPERVISOR "Skills (${(j:, :)skills}) cannot be attached to $agent — grant skipped."
+        fi
+    fi
+    return 0
+}
+
+# Wake the supervisor for a failed attempt. On success (0) SUP_ACTION and
+# SUP_DECISION_FILE are set and the decision file is valid.
+# Usage: supervise_failure <round> <id> <dirname> <phase> <ms> <task> <subtask>
+supervise_failure() {
+    local round=$1 id=$2 dirname=$3
+    local sdir="$dirname/supervisor" base="${dirname:t}"
+    mkdir -p "$sdir"
+    local -a prior; prior=("$sdir"/decision_*.json(N))
+    local n=$(( ${#prior} + 1 ))
+    local df="${sdir:A}/decision_$n.json"
+    local ssid="prd-supervisor-${SESSION_DIR:t}"
+    SUP_ACTION=""
+    SUP_DECISION_FILE="$df"
+    SUP_PRP_AMENDED=0
+
+    local history="(none - this is the first time this item needs you)"
+    if (( ${#prior} )); then
+        history=$(for f in "${prior[@]}"; do jq -r '"- \(input_filename | sub(".*/"; "")): class=\(.class // "?") action=\(.action // "?") - \(.summary // "")"' "$f" 2>/dev/null; done)
+    fi
+    local human=""
+    [[ -s "$sdir/HUMAN_NOTES.md" ]] && human="The human operator left guidance for this item (authoritative): $sdir/HUMAN_NOTES.md"
+    local impl_sid="${SUP_IMPL_SESSION:-prd-impl-$base}"
+    local tree_state
+    tree_state=$(git status --short 2>/dev/null | head -40)
+
+    local tasks_bak prp_bak=""
+    tasks_bak=$(mktemp -t prd-sup-tasks.XXXXXX)
+    cp -f "$TASKS_FILE" "$tasks_bak" 2>/dev/null
+    if [[ -f "$dirname/PRP.md" ]]; then
+        prp_bak="$sdir/PRP.before-decision_$n.md"
+        cp -f "$dirname/PRP.md" "$prp_bak"
+    fi
+
+    local prompt
+    prompt=$(cat <<SUPERVISOR_EOF
+You are the PIPELINE SUPERVISOR of an autonomous implementation pipeline (run-prd.sh).
+You are woken only when a work item fails. An implementation attempt just ended without
+success and the pipeline is paused on it. Nothing that depends on this item will run until
+it is resolved, so the quality of your decision decides whether the product ships on time.
+
+Your job: find out WHY it failed, decide the smallest safe remedy, and write ONE decision
+file. You are the accountable adult here - a rational, senior engineer responsible for
+getting this product to market on time. Most failures in this pipeline are NOT real
+engineering problems: an agent ran a command that opens an editor/pager/interactive screen
+and never got out; a rule or constraint was read so literally that it blocked the only
+sensible way to do the job; a needed tool/MCP server/skill was not attached; the network
+or an API was flaky; a watchdog fired while the agent was still making progress. If the
+cause would look silly or unnecessary to that senior engineer, remove the obstacle and get
+the item moving. Do not escalate what you can safely fix; do not "fix" what you cannot.
+
+## THE INCIDENT
+- Item: $(get_scope_name) $id - $(get_item_title "${@:4}")
+- Failure kind reported by the orchestrator: ${ITEM_FAIL_KIND:-unknown}
+- Detail: ${ITEM_FAIL_DETAIL:-n/a}
+- Output of the failed attempt: ${ITEM_FAIL_LOG:-(not captured)}
+- Supervisor round for this item in this run: $round of $SUPERVISOR_MAX_ROUNDS (after the last round the item is escalated to a human)
+- Earlier decisions on this item:
+$history
+${human:+- $human
+}
+## WHERE THINGS ARE
+- Project root (your cwd): $PWD
+- The item's PRP (implementation plan): $dirname/PRP.md
+- The item's research notes: $dirname/research/
+- Task tree (READ-ONLY for you): $TASKS_FILE
+- PRD (READ-ONLY, human-owned): $PRD_FILE - snapshot: $SESSION_DIR/prd_snapshot.md
+- Breakdown/architecture research: $SESSION_DIR/architecture/
+- Implementation agent: wrapper "${SUP_IMPL_AGENT:-$IMPL_AGENT}", session "$impl_sid"
+- Research agent sessions for this item: "prd-prp-$base" and/or "prd-research-$base"
+- Breakdown agent session: "prd-breakdown-${SESSION_DIR:t}"
+- Uncommitted work in the tree right now (the failed attempt's partial work):
+${tree_state:-(clean)}
+
+## YOUR TOOLBOX  ($PRD_SV --help)
+  $PRD_SV transcript $impl_sid --stats            overview: errors, slowest and OPEN tool calls
+  $PRD_SV transcript $impl_sid --last 40          condensed recent history (prompts, replies, tool calls + results)
+  $PRD_SV transcript $impl_sid --errors           only failed tool calls       (also: --calls, --grep RE, --full)
+  $PRD_SV agents                                  every agent launched this session (wrapper, session, kickoff prompt)
+  $PRD_SV ask impl $id "question"                 talk to the failed agent in its own session and model
+  $PRD_SV ask research $id "question"             ... to the agent that researched/wrote the PRP
+  $PRD_SV ask breakdown - "question"              ... to the agent that broke the PRD into tasks (re-invoked from its
+                                                  kickoff prompt and artifacts if its session is gone)
+  $PRD_SV caps                                    MCP servers, skills and agent wrappers you may grant
+You also have your normal tools: read the code, the PRP, the logs; run read-only commands
+(git status/diff, test runners, curl to check connectivity, env | grep for a variable NAME).
+Talk to the agents when it saves you guessing - they know what they were trying to do.
+
+## CLASSIFY the failure ("class")
+  spec           the PRD/requirement is improper, incomplete, contradictory or impossible
+  research       the PRP is wrong or thin (bad file paths, wrong API, missing context)
+  implementation the plan was fine, the agent just did it badly or gave up
+  tooling        wrong/missing tool, MCP server, skill; a command that needs a TTY; bad CLI usage
+  constraints    a rule in the PRP/prompt blocked the sensible approach (too many rules)
+  hang           stuck on a long-running or interactive command; watchdog/timeout
+  environment    broken build, missing system dependency, disk, ports, stale processes
+  network        API/network/registry outage or rate limit
+  credentials    a secret, login, token or permission is missing
+  breakdown      the task itself is wrong: bad split, wrong order, missing prerequisite task
+  other          explain
+and rate "severity" (low | medium | high | critical) by combined severity, complexity and blast radius.
+
+## DECIDE ("action") - prefer the first one that truly fits
+  retry_same   Resume the SAME agent session with your guidance. The default for tooling,
+               constraints, hang, network and most implementation failures. You MAY amend
+               the PRP ($dirname/PRP.md) first, but ONLY with MINOR, PROCEDURAL changes:
+               how to run a command non-interactively, which tool to use, a relaxed or
+               clarified procedural rule, a corrected path, an ordering/strategy tweak. You
+               may NOT make SUBSTANTIVE changes: scope, requirements, acceptance criteria,
+               required tests or anything the PRD mandates stay exactly as they are. Put
+               every amendment under a "## Supervisor Amendments" heading at the END of the
+               PRP (date + reason); do not rewrite the plan. Larger edits are rejected by
+               the orchestrator and turned into a replan.
+  retry_fresh  You no longer trust this agent session (polluted context, bad habits, weak
+               model for this item). A fresh agent starts over on the same PRP with your
+               briefing. Optional: "agent" (another wrapper from '$PRD_SV caps'),
+               "reset_worktree": true to set the partial work aside first, "grants".
+  replan       The PRP is the problem and minor amendments will not save it. The item goes
+               back to its research agent with your feedback, then is implemented again.
+  rebreakdown  The task list is the problem (after a round or two of retries, or when it is
+               obvious). The breakdown agent is given your "breakdown_brief" and re-creates
+               the affected tasks; the run then restarts on the new tree. Complete work is kept.
+  escalate     Only a human can unblock this: a missing credential/permission, a real PRD
+               contradiction, an external outage that will not clear, a decision that is not
+               yours to make, or you are simply not confident any agent should proceed.
+               The human is pinged immediately.
+"grants" (retry_same / retry_fresh), all optional: {"mcp_servers": [names], "skills": [names],
+"timeout_seconds": N}. Grant a capability only if it exists in '$PRD_SV caps', is actually
+needed, and is safe. NEVER put a secret value in any file or prompt, never weaken security
+controls, never grant what the project's own rules forbid: a missing credential is an
+escalation, not something to work around.
+
+## HARD LIMITS
+- Do NOT implement the item yourself and do not edit source files. You diagnose and direct.
+- The only file you may modify is $dirname/PRP.md (minor/procedural amendments, as above).
+- Never edit the PRD, any PRD companion doc, tasks.json, or anything else under $PLAN_DIR/.
+- Never run prd / run-prd.sh / tsk. Never commit, stash, reset or clean the git tree.
+
+## OUTPUT - write exactly this JSON (with your file-writing tool) to:
+  $df
+{
+  "class": "...", "severity": "...",
+  "summary": "one or two plain sentences: what went wrong",
+  "root_cause": "the specific cause, with the evidence you found (command, file, error)",
+  "action": "retry_same | retry_fresh | replan | rebreakdown | escalate",
+  "agent_guidance": "retry_*: the message the agent will receive - concrete and actionable (what failed, why, exactly what to do instead). replan: the feedback for the research agent.",
+  "prp_amended": false,
+  "agent": "",
+  "reset_worktree": false,
+  "grants": {"mcp_servers": [], "skills": [], "timeout_seconds": 0},
+  "breakdown_brief": "rebreakdown: what is wrong with the task list and what the affected tasks should become",
+  "human_action": "escalate: exactly what you need the human to do or decide",
+  "blocks": ["escalate: ids of not-yet-complete items that depend on this one in practice even though tasks.json does not declare it"],
+  "halt_pipeline": false
+}
+Set "halt_pipeline": true (escalate only) when continuing with the remaining independent
+items would be unsafe or pointless (e.g. the build is broken for everyone). Then reply with
+a two-line summary of your decision.
+SUPERVISOR_EOF
+)
+    _plog magenta SUPERVISOR "Waking the supervisor ($SUPERVISOR_AGENT) for $id — ${ITEM_FAIL_KIND:-failure}: ${ITEM_FAIL_DETAIL:-no detail} (round $round/$SUPERVISOR_MAX_ROUNDS)"
+    export PRD_SV_SESSION_DIR="${SESSION_DIR:A}" PRD_SV_AGENT_POOL="$(_sup_pool)"
+    PRD_PANE_LABEL="supervisor $id" PRD_PANE_SESSION="$ssid" PI_AGENT_TIMEOUT="$SUPERVISOR_TIMEOUT" \
+        run_with_retry_stdin "$prompt" $SUPERVISOR_AGENT --thinking xhigh --session-id "$ssid"
+    if [[ "$SHUTDOWN_REQUESTED" != "true" ]] && ! _sup_decision_valid "$df"; then
+        _plog yellow SUPERVISOR "No valid decision file yet — asking the supervisor to write it..."
+        PRD_PANE_LABEL="supervisor $id (retry)" PRD_PANE_SESSION="$ssid" PI_AGENT_TIMEOUT="$SUPERVISOR_TIMEOUT" \
+            run_with_retry_stdin "You did not write a valid decision file. Write the decision JSON now, to exactly: $df  - it needs at least \"class\", \"severity\", \"summary\", \"root_cause\" and an \"action\" that is one of retry_same, retry_fresh, replan, rebreakdown, escalate." \
+            $SUPERVISOR_AGENT --thinking xhigh --session-id "$ssid"
+    fi
+
+    # tasks.json is the orchestrator's: undo anything the supervisor did to it.
+    if [[ -s "$tasks_bak" ]] && ! cmp -s "$tasks_bak" "$TASKS_FILE"; then
+        _plog red PROTECT "Supervisor modified $TASKS_FILE — reverted."
+        cp -f "$tasks_bak" "$TASKS_FILE"
+    fi
+    rm -f "$tasks_bak"
+    # The PRP must survive, and an amendment must stay minor.
+    if [[ -n "$prp_bak" && ! -f "$dirname/PRP.md" ]]; then
+        cp -f "$prp_bak" "$dirname/PRP.md"
+        _plog red PROTECT "Supervisor removed PRP.md — restored."
+    fi
+    [[ "$SHUTDOWN_REQUESTED" == "true" ]] && return 1
+    if ! _sup_decision_valid "$df"; then
+        _plog red SUPERVISOR "The supervisor produced no usable decision for $id."
+        [[ -n "$prp_bak" ]] && { cp -f "$prp_bak" "$dirname/PRP.md"; rm -f "$prp_bak" }
+        return 1
+    fi
+    SUP_ACTION=$(jq -r '.action' "$df")
+    if [[ -n "$prp_bak" ]]; then
+        if cmp -s "$prp_bak" "$dirname/PRP.md"; then
+            rm -f "$prp_bak"
+        else
+            local changed
+            changed=$(diff -U0 "$prp_bak" "$dirname/PRP.md" 2>/dev/null | grep -c '^[+-][^+-]')
+            diff -u "$prp_bak" "$dirname/PRP.md" > "$sdir/prp_amendment_$n.diff" 2>/dev/null
+            if (( changed > SUPERVISOR_PRP_MAX_DIFF )); then
+                cp -f "$prp_bak" "$dirname/PRP.md"
+                _plog yellow SUPERVISOR "PRP amendment was $changed changed lines (limit $SUPERVISOR_PRP_MAX_DIFF = minor/procedural only) — rejected and reverted; proposal kept at $sdir/prp_amendment_$n.diff"
+                if [[ "$SUP_ACTION" == retry_* ]]; then
+                    SUP_ACTION="replan"
+                    _plog yellow SUPERVISOR "A change that large is a re-plan: sending $id back to research with the supervisor's diagnosis."
+                fi
+            else
+                SUP_PRP_AMENDED=1
+                _plog cyan SUPERVISOR "PRP amended by the supervisor ($changed changed lines): $sdir/prp_amendment_$n.diff"
+            fi
+        fi
+    fi
+    _plog magenta SUPERVISOR "Decision for $id: $(jq -r '"\(.class // "?") / \(.severity // "?")"' "$df") → $SUP_ACTION"
+    _plog magenta SUPERVISOR "  $(jq -r '.summary' "$df")"
+    return 0
+}
+
+# Replace this process with a fresh run of the pipeline (same arguments).
+prd_reexec() {
+    [[ -n "$RESEARCH_PID" ]] && kill -TERM "$RESEARCH_PID" 2>/dev/null
+    await_inflight_commit
+    prd_pane_cleanup_all
+    [[ -n "$PRD_PROTECT_TMP" ]] && rm -rf "$PRD_PROTECT_TMP"
+    [[ "$PRP_PIPELINE_RUNNING" == "$$" ]] && unset PRP_PIPELINE_RUNNING
+    exec "$PRD_SELF" "${PRD_ORIG_ARGS[@]}"
+}
+
+# The "escalate" remedy: mark Failed, hold dependents, set the work aside,
+# write ESCALATION.md, ping the human. Returns 1 (item failed) or exits (halt).
+# Usage: _sup_escalate <id> <dirname> <fallback-reason>
+_sup_escalate() {
+    local id=$1 dirname=$2 why=$3
+    local sdir="$dirname/supervisor" df="$SUP_DECISION_FILE"
+    mkdir -p "$sdir"
+    local class="unknown" severity="unknown" summary="$why" root="" human="Investigate and decide how to proceed." halt="false"
+    local -a blocks
+    if [[ -n "$df" ]] && _sup_decision_valid "$df" && [[ "$(jq -r '.action' "$df")" == "escalate" ]]; then
+        class=$(jq -r '.class // "unknown"' "$df")
+        severity=$(jq -r '.severity // "unknown"' "$df")
+        summary=$(jq -r '.summary // ""' "$df")
+        root=$(jq -r '.root_cause // ""' "$df")
+        human=$(jq -r '.human_action // "" | if . == "" then "Investigate and decide how to proceed." else . end' "$df")
+        halt=$(jq -r '.halt_pipeline // false' "$df")
+        blocks=(${(f)"$(jq -r '(.blocks // [])[] | strings' "$df" 2>/dev/null)"})
+    elif [[ -n "$df" ]] && _sup_decision_valid "$df"; then
+        summary="$why Last supervisor finding: $(jq -r '.summary // ""' "$df")"
+        root=$(jq -r '.root_cause // ""' "$df")
+        class=$(jq -r '.class // "unknown"' "$df")
+        severity=$(jq -r '.severity // "unknown"' "$df")
+    fi
+    [[ "$SUPERVISOR_HALT_ON_ESCALATE" == "true" ]] && halt="true"
+
+    CURRENT_PROCESSING_STATUS="Failed"
+    run_with_retry tsk_cmd update "$id" Failed
+
+    # Record undeclared dependents as REAL dependencies so the deterministic
+    # gate (check_dependencies_satisfied) holds them. Committed at once:
+    # restore_tasks_json rebuilds tasks.json from HEAD and would drop the edges.
+    local held=""
+    if (( ${#blocks} )); then
+        local ids_json
+        ids_json=$(print -rl -- "${blocks[@]}" | jq -R . | jq -s .)
+        held=$(jq -r --arg fid "$id" --argjson ids "$ids_json" \
+            '[.. | objects | select(.id? and (.id | IN($ids[])) and .id != $fid
+               and (.status // "") != "Complete" and (.status // "") != "Completed") | .id] | join(" ")' "$TASKS_FILE" 2>/dev/null)
+        if [[ -n "$held" ]]; then
+            local tmp; tmp=$(mktemp -t prd-sup-deps.XXXXXX)
+            if jq --arg fid "$id" --argjson ids "$(print -rl -- ${=held} | jq -R . | jq -s .)" \
+                '(.. | objects | select(.id? and (.id | IN($ids[])))) |= (.dependencies = (((.dependencies // []) + [$fid]) | unique))' \
+                "$TASKS_FILE" > "$tmp" 2>/dev/null && jq empty "$tmp" 2>/dev/null; then
+                cp -f "$tmp" "$TASKS_FILE"
+                await_inflight_commit
+                git add "$TASKS_FILE" 2>/dev/null
+                git commit -q -m "Supervisor: hold $held behind failed $id" -- "$TASKS_FILE" &>/dev/null || true
+                _plog cyan SUPERVISOR "Dependents now held behind $id (recorded as dependencies): $held"
+            else
+                held=""
+            fi
+            rm -f "$tmp"
+        fi
+    fi
+    local declared
+    declared=$(jq -r --arg fid "$id" '[.. | objects | select(.id? and ((.dependencies // []) | index($fid))) | .id] | join(" ")' "$TASKS_FILE" 2>/dev/null)
+
+    quarantine_item_work "$id" "$dirname" "escalated: $class"
+
+    local esc="$sdir/ESCALATION.md"
+    cat > "$esc" <<ESC_EOF
+# ESCALATION — $id needs a human
+
+- **When:** $(date '+%Y-%m-%d %H:%M:%S')
+- **Item:** $id — $(jq -r --arg iid "$id" '[.. | objects | select(.id? == $iid) | .title // ""][0] // ""' "$TASKS_FILE" 2>/dev/null)
+- **Class / severity:** $class / $severity
+- **Pipeline:** $([[ "$halt" == "true" ]] && print "HALTED" || print "continuing with independent items; everything that depends on $id is held")
+
+## What happened
+$summary
+
+## Root cause
+${root:-(not determined)}
+
+## What is needed from you
+$human
+
+## Held until this is resolved
+${declared:-(no other item depends on $id)}
+
+## Evidence
+- Supervisor decision: ${df:-(none)}
+- Failed attempt output: ${ITEM_FAIL_LOG:-(not captured)}
+- Partial work set aside at: ${QUARANTINE_REF:-(nothing to set aside)}
+- Agent history: \`$PRD_SV transcript prd-impl-${dirname:t} --last 40\`
+
+## To resume
+1. Fix what is described above.
+2. Optional: write guidance for the agents into \`$sdir/HUMAN_NOTES.md\` (it is handed to
+   the supervisor and to the implementing agent, and overrides the PRP where they conflict).
+3. \`prd task next-failed --retry && prd\`
+ESC_EOF
+    print -P "\n%F{red}%B[ESCALATE]%b%f %B$id needs a human%b ($class / $severity)"
+    print -r -- "           $summary"
+    print -r -- "           Needed: $human"
+    print -r -- "           Details: $esc"
+    local msg=":rotating_light: **prd pipeline needs you** — \`${PWD:t}\` · session \`${SESSION_DIR:t}\`
+**Item:** \`$id\` — $(jq -r --arg iid "$id" '[.. | objects | select(.id? == $iid) | .title // ""][0] // ""' "$TASKS_FILE" 2>/dev/null)
+**Class / severity:** $class / $severity
+**What happened:** $summary
+**What I need from you:** $human
+**Held behind it:** ${declared:-nothing else}
+**Pipeline:** $([[ "$halt" == "true" ]] && print "HALTED" || print "continuing with independent items")
+**Details:** \`${esc:A}\`
+Resume: \`prd task next-failed --retry && prd\`"
+    if notify_human "$msg"; then
+        _plog green ESCALATE "Human pinged on Mattermost."
+    elif [[ -n "${MATTERMOST_WEBHOOK_URL:-}" ]]; then
+        _plog yellow ESCALATE "Mattermost ping FAILED (webhook unreachable or MATTERMOST_WEBHOOK_URL is not a usable URL)."
+    else
+        _plog yellow ESCALATE "MATTERMOST_WEBHOOK_URL is not set — no ping sent."
+    fi
+    if [[ "$halt" == "true" ]]; then
+        [[ -n "$RESEARCH_PID" ]] && kill -TERM "$RESEARCH_PID" 2>/dev/null
+        print -P "%F{red}%B[HALT]%b%f Pipeline halted on the escalation of $id."
+        print -P "%F{blue}[GIT]%f Persisting current state before halt..."
+        smart_commit
+        exit 1
+    fi
+    return 1
+}
+
+# The "rebreakdown" remedy. On success this never returns (the pipeline
+# re-execs on the new task tree); a non-zero return means it could not be done
+# and the caller escalates.
+# Usage: _sup_rebreakdown <id> <dirname>
+_sup_rebreakdown() {
+    local id=$1 dirname=$2 df="$SUP_DECISION_FILE"
+    local sup="$SESSION_DIR/supervisor"
+    mkdir -p "$sup"
+    local cf="$sup/rebreakdown_count" count=0
+    [[ -f "$cf" ]] && count=$(<"$cf")
+    [[ "$count" == <-> ]] || count=0
+    if (( count >= SUPERVISOR_REBREAKDOWN_MAX )); then
+        _plog yellow SUPERVISOR "Re-breakdown limit ($SUPERVISOR_REBREAKDOWN_MAX per session) reached — escalating instead."
+        return 1
+    fi
+    local brief
+    brief=$(jq -r '.breakdown_brief // "" | if . == "" then empty else . end' "$df" 2>/dev/null)
+    [[ -z "$brief" ]] && brief=$(jq -r '"\(.summary // "")\n\(.root_cause // "")"' "$df" 2>/dev/null)
+
+    quarantine_item_work "$id" "$dirname" "rebreakdown"
+    local stamp; stamp=$(date +%Y%m%d-%H%M%S)
+    local bak="$sup/tasks.before-rebreakdown-$stamp.json"
+    cp -f "$TASKS_FILE" "$bak" || return 1
+    local bsid="prd-breakdown-${SESSION_DIR:t}" bprompt
+    bprompt="[PIPELINE SUPERVISOR -> BREAKDOWN AGENT]
+You produced the task breakdown in $TASKS_FILE. Implementation of $(get_scope_name) $id has failed repeatedly and the pipeline supervisor has concluded that the TASK LIST is the cause, not the implementing agents.
+
+## Supervisor's findings
+$brief
+
+## Evidence you can read
+- Supervisor decision: $df
+- The failed item's PRP and research: $dirname/
+- If you no longer have your original context: your kickoff prompt is in $SESSION_DIR/agents/ (breakdown-session.prompt.md), your research in $SESSION_DIR/architecture/, the PRD you decomposed in $SESSION_DIR/prd_snapshot.md.
+
+## What to do
+Re-create the AFFECTED tasks in $TASKS_FILE, in place, so the work can actually be implemented:
+1. Keep the blast radius minimal. Every item that is Complete and not affected keeps its content and its Complete status. Do not reset finished work.
+2. Rewrite, split, re-order or replace the affected items; add a missing prerequisite task if that is the problem. New and rewritten items get status \"Planned\". $id itself must not stay \"Failed\": it is either rewritten (Planned) or replaced.
+3. Update statuses where appropriate (an item your change makes unnecessary may be removed; work that already exists in the codebase may be marked Complete only if you verified it).
+4. Same schema and rules as the original breakdown: full dotted IDs, positional numbering that resets per parent, correct \"dependencies\" arrays (every consumer lists its producers), context_scope contracts, prd_selectors where they were used.
+5. Do NOT edit the PRD or any PRP. Write only $TASKS_FILE.
+Then reply with a short summary: which items changed and why."
+    _plog magenta SUPERVISOR "Asking the breakdown agent ($BREAKDOWN_AGENT) to re-create the tasks affected by $id..."
+    PRD_PANE_LABEL="re-breakdown ($id)" PRD_PANE_SESSION="$bsid" \
+        run_with_retry_stdin "$bprompt" $BREAKDOWN_AGENT --thinking xhigh --session-id "$bsid" --system-prompt "$TASK_BREAKDOWN_SYSTEM_PROMPT"
+    if [[ "$SHUTDOWN_REQUESTED" == "true" ]]; then
+        cp -f "$bak" "$TASKS_FILE"
+        return 130
+    fi
+    if ! jq -e '(.backlog | type == "array") and (.backlog | length > 0)' "$TASKS_FILE" >/dev/null 2>&1 \
+       || cmp -s "$bak" "$TASKS_FILE"; then
+        _plog red SUPERVISOR "Re-breakdown produced no valid change to $TASKS_FILE — restoring it and escalating."
+        cp -f "$bak" "$TASKS_FILE"
+        return 1
+    fi
+    canonicalize_task_ids "$TASKS_FILE" "$SESSION_DIR"
+    # Items whose definition changed must not reuse a PRP written for the old
+    # definition (execute_item skips research when PRP.md exists).
+    local changed_ids cid cdir
+    changed_ids=$(jq -r --slurpfile old "$bak" '
+        def sigs: [.. | objects | select(.id? and (.status? != null))
+                   | {key: .id, value: ({title, description, context_scope, dependencies} | tostring)}] | from_entries;
+        ($old[0] | sigs) as $o
+        | [.. | objects | select(.id? and (.status? != null))
+           | select((.status != "Complete") and (.status != "Completed"))
+           | select(($o[.id] // "") != ({title, description, context_scope, dependencies} | tostring)) | .id] | .[]' \
+        "$TASKS_FILE" 2>/dev/null)
+    for cid in ${(f)changed_ids}; do
+        cdir="$SESSION_DIR/${cid//./}"
+        if [[ -f "$cdir/PRP.md" ]]; then
+            mkdir -p "$cdir/supervisor"
+            mv -f "$cdir/PRP.md" "$cdir/supervisor/PRP.superseded-$stamp.md"
+        fi
+        rm -f "$cdir/.issue_retry_count" "$cdir/issue_feedback.md" 2>/dev/null
+        tsk -f "$TASKS_FILE" update "$cid" Planned &>/dev/null
+    done
+    if [[ "$(jq -r --arg iid "$id" '[.. | objects | select(.id? == $iid) | .status][0] // ""' "$TASKS_FILE" 2>/dev/null)" == "Failed" ]]; then
+        tsk -f "$TASKS_FILE" update "$id" Planned &>/dev/null
+    fi
+    print -r -- $(( count + 1 )) > "$cf"
+    _plog green SUPERVISOR "Task list re-created. Changed/new items: ${${(f)changed_ids}:-(statuses only)}"
+    await_inflight_commit
+    git add "$TASKS_FILE" "$SESSION_DIR" 2>/dev/null
+    git commit -q -m "Supervisor: re-breakdown of tasks affected by failed $id" &>/dev/null || true
+    _plog cyan SUPERVISOR "Restarting the pipeline on the new task tree..."
+    prd_reexec
+    return 1   # only reached if exec failed
+}
+
+# Execute one work item, with the supervisor in the loop.
+# Same contract as before (rc 0 done · 1 Failed · 2 legacy issue-retry ·
+# 3 dependency-blocked · 130 interrupted); see handle_item_result.
+# Usage: execute_item <id> <dirname> <phase_num> <ms_num> <task_num> <subtask_num>
+execute_item() {
+    local id=$1 dirname=$2
+    local rc round=0 df guidance prp_note new_agent tree_note
+    local cur_agent="" cur_sid=""     # agent/session in use after a retry_fresh (sticky across rounds)
+    _sup_reset_overrides
+    SUP_DECISION_FILE=""
+    _item_baseline_capture
+    while true; do
+        ITEM_FAIL_KIND=""
+        ITEM_FAIL_DETAIL=""
+        ITEM_FAIL_LOG=""
+        _execute_item_attempt "$@"
+        rc=$?
+        case $rc in 0|3|130) return $rc ;; esac
+        if [[ "$SHUTDOWN_REQUESTED" == "true" ]]; then
+            [[ $rc -eq 4 ]] && { restore_tasks_json "Planned"; return 130 }
+            return $rc
+        fi
+        if ! supervisor_enabled; then
+            # No supervisor: the old behaviour, plus quarantine on a hard failure.
+            [[ $rc -eq 1 ]] && quarantine_item_work "$id" "$dirname" "${ITEM_FAIL_KIND:-failed}"
+            return $rc
+        fi
+        (( round++ ))
+        if (( round > SUPERVISOR_MAX_ROUNDS )); then
+            _plog red SUPERVISOR "$id is still failing after $SUPERVISOR_MAX_ROUNDS supervisor interventions — escalating."
+            _sup_escalate "$id" "$dirname" "Still failing after $SUPERVISOR_MAX_ROUNDS supervisor interventions in this run (last failure: ${ITEM_FAIL_KIND:-unknown} — ${ITEM_FAIL_DETAIL:-n/a})."
+            return 1
+        fi
+        if ! supervise_failure "$round" "$@"; then
+            if [[ "$SHUTDOWN_REQUESTED" == "true" ]]; then
+                restore_tasks_json "Planned"
+                return 130
+            fi
+            SUP_DECISION_FILE=""
+            _sup_escalate "$id" "$dirname" "The supervisor could not produce a decision (agent error or timeout). Failure: ${ITEM_FAIL_KIND:-unknown} — ${ITEM_FAIL_DETAIL:-n/a}."
+            return 1
+        fi
+        df="$SUP_DECISION_FILE"
+        guidance=$(jq -r '.agent_guidance // ""' "$df")
+        [[ -z "$guidance" ]] && guidance=$(jq -r '"\(.summary // "")\n\(.root_cause // "")"' "$df")
+        _sup_reset_overrides
+        SUP_IMPL_AGENT="$cur_agent"
+        SUP_IMPL_SESSION="$cur_sid"
+        case "$SUP_ACTION" in
+            retry_same|retry_fresh)
+                if [[ ! -f "$dirname/PRP.md" ]]; then
+                    # nothing to retry against (research never produced a PRP)
+                    _item_prepare_replan "$id" "$dirname" "$guidance"
+                    continue
+                fi
+                new_agent=$(jq -r '.agent // ""' "$df")
+                [[ "$new_agent" == "${cur_agent:-$IMPL_AGENT}" ]] && new_agent=""
+                if [[ -n "$new_agent" ]]; then
+                    if [[ " $(_sup_pool) " != *" $new_agent "* ]] || ! (( $+functions[$new_agent] )); then
+                        _plog yellow SUPERVISOR "Agent '$new_agent' is not in the allowed pool ($(_sup_pool)) — keeping ${cur_agent:-$IMPL_AGENT}."
+                        new_agent=""
+                    fi
+                fi
+                _sup_apply_grants "$df" "${new_agent:-${cur_agent:-$IMPL_AGENT}}"
+                prp_note=""
+                (( SUP_PRP_AMENDED )) && prp_note=$'\n\n'"The PRP at $dirname/PRP.md was amended by the supervisor (see its 'Supervisor Amendments' section). Re-read it before continuing."
+                if [[ "$SUP_ACTION" == "retry_same" && -z "$new_agent" ]]; then
+                    SUP_IMPL_PROMPT="[PIPELINE SUPERVISOR] Your attempt at $(get_scope_name) $id did not complete (${ITEM_FAIL_KIND:-failure}). I investigated; here is what went wrong and what to do about it.
+
+$guidance$prp_note
+
+Continue the implementation of the PRP ($dirname/PRP.md) from the CURRENT state of the working tree — inspect it first, do not start over. All the original rules still apply except where this message says otherwise. When the work is complete and its tests pass, end with exactly {\"result\":\"success\"}; if you are genuinely blocked, end with {\"result\":\"issue\",\"message\":\"...\"} and explain."
+                    _plog cyan SUPERVISOR "Resuming the same agent on $id with the supervisor's guidance."
+                else
+                    tree_note="The previous attempt's partial work is still in the working tree: inspect it (git status / git diff) and keep only what is sound."
+                    if [[ "$(jq -r '.reset_worktree // false' "$df")" == "true" ]]; then
+                        quarantine_item_work "$id" "$dirname" "supervisor reset before fresh attempt" \
+                            && tree_note="The previous attempt's partial work was set aside; you start from a clean tree."
+                    fi
+                    [[ -n "$new_agent" ]] && cur_agent="$new_agent"
+                    cur_sid="prd-impl-${dirname:t}-r$(date +%H%M%S)"
+                    SUP_IMPL_AGENT="$cur_agent"
+                    SUP_IMPL_SESSION="$cur_sid"
+                    SUP_IMPL_PROMPT="$PRP_EXECUTE_PROMPT Execute the PRP for $(get_scope_name) $id. The PRP file is located at: $dirname/PRP.md. READ IT NOW.
+
+SUPERVISOR BRIEFING - a previous agent FAILED this item (${ITEM_FAIL_KIND:-failure}). Do not repeat its mistake:
+
+$guidance$prp_note
+
+$tree_note$(_item_context_notes "$dirname")"
+                    _plog cyan SUPERVISOR "Briefing a fresh agent (${SUP_IMPL_AGENT:-$IMPL_AGENT}) for $id."
+                fi
+                CURRENT_PROCESSING_STATUS="Implementing"
+                run_with_retry tsk_cmd update "$id" Implementing
+                continue
+                ;;
+            replan)
+                _plog cyan SUPERVISOR "Sending $id back to research with the supervisor's feedback."
+                _item_prepare_replan "$id" "$dirname" "$guidance"
+                continue
+                ;;
+            rebreakdown)
+                _sup_rebreakdown "$id" "$dirname"
+                [[ $? -eq 130 ]] && { restore_tasks_json "Planned"; return 130 }
+                _sup_escalate "$id" "$dirname" "The supervisor judged the task list to be wrong, but a re-breakdown was not possible."
+                return 1
+                ;;
+            escalate|*)
+                _sup_escalate "$id" "$dirname" "Escalated by the supervisor."
+                return 1
+                ;;
+        esac
+    done
 }
 
 # Track consecutive items the loop could NOT implement and HALT when a streak
@@ -4791,9 +6150,12 @@ run_item_and_check() {
     return 0
 }
 
-# Execute a single work item (phase/milestone/task/subtask)
-# Usage: execute_item <id> <dirname> <phase_num> <ms_num> <task_num> <subtask_num>
-execute_item() {
+# ONE attempt at a work item (phase/milestone/task/subtask): research if needed,
+# then implement. Called in a loop by execute_item (above), which puts the
+# supervisor between attempts. Extra return code 4 = the agent reported an
+# issue and a supervisor is available to decide what to do about it.
+# Usage: _execute_item_attempt <id> <dirname> <phase_num> <ms_num> <task_num> <subtask_num>
+_execute_item_attempt() {
     local id=$1
     local dirname=$2
     local phase_num=$3
@@ -4882,7 +6244,7 @@ execute_item() {
             print -P "%F{yellow}[ISSUE RETRY]%f Including feedback from previous implementation attempt"
         fi
 
-        PRD_PANE_LABEL="research $id" PRD_PANE_SESSION="prd-prp-$(basename "$dirname")" run_with_retry_stdin "$PRP_CREATE_PROMPT Create a PRP for $(get_scope_name) $id of the PRD. Store it at $dirname/PRP.md.
+        local _rprompt="Create a PRP for $(get_scope_name) $id of the PRD. Store it at $dirname/PRP.md.
 
 SCOPE: Write ONLY this item's PRP ($id). You were asked for ONE PRP. Writing PRPs for other items in this session is allowed ONLY after you clear the MULTI-PRP BATCHING POLICY in the prompt (full task tree + full PRD + thorough per-item research for EVERY PRP you write). When in doubt, write one.
 <item_title>$(get_item_title $phase_num $ms_num $task_num $subtask_num)</item_title>
@@ -4897,7 +6259,9 @@ $prd_index_content
 <issue_feedback>
 $issue_feedback
 </issue_feedback>
-<plan_status>$(tsk_cmd status)</plan_status>" $AGENT --session-id "prd-prp-$(basename "$dirname")" $PRP_AGENT_MCP_ARGS
+<plan_status>$(tsk_cmd status)</plan_status>"
+        agent_register research "$id" "$AGENT" "prd-prp-$(basename "$dirname")" research "$PRP_CREATE_PROMPT" "$_rprompt"
+        PRD_PANE_LABEL="research $id" PRD_PANE_SESSION="prd-prp-$(basename "$dirname")" run_with_retry_stdin "$PRP_CREATE_PROMPT $_rprompt" $AGENT --session-id "prd-prp-$(basename "$dirname")" $PRP_AGENT_MCP_ARGS
         # Check for interruption before marking as failed
         if [[ "$SHUTDOWN_REQUESTED" == "true" ]]; then
             print -P "%F{yellow}[INTERRUPTED]%f PRP creation interrupted - leaving in Researching state for resume"
@@ -4914,6 +6278,7 @@ $issue_feedback
         fi
         if [[ ! -f "$dirname/PRP.md" ]]; then
             print -P "%F{red}[FAILED]%f PRP creation failed for $id - marking as Failed and continuing"
+            _item_fail_note "$dirname" research_failed "The research agent (session prd-prp-$(basename "$dirname")) did not produce $dirname/PRP.md, even when re-prompted."
             run_with_retry tsk_cmd update "$id" Failed
             return 1
         fi
@@ -4936,6 +6301,13 @@ $issue_feedback
     local agent_exit_status=1
     local attempt=1
     local delay=5
+    # Who implements, in which session, with what prompt. Defaults unless a
+    # supervisor decision changed them for this attempt (see execute_item).
+    local impl_agent="${SUP_IMPL_AGENT:-$IMPL_AGENT}"
+    local impl_sid="${SUP_IMPL_SESSION:-prd-impl-$(basename "$dirname")}"
+    local impl_prompt="$SUP_IMPL_PROMPT"
+    [[ -z "$impl_prompt" ]] && impl_prompt="$PRP_EXECUTE_PROMPT Execute the PRP for $(get_scope_name) $id. The PRP file is located at: $dirname/PRP.md. READ IT NOW.$(_item_context_notes "$dirname")"
+    local hang_restarts=0
 
     while true; do
         # Check for shutdown before each attempt
@@ -4958,13 +6330,38 @@ $issue_feedback
         # these invisible in session history and un-resumable.
         # Use pipefail to get the agent's exit status, not tee's
         prd_protect_snapshot
+        local _kick=""
+        [[ "$impl_prompt" == "$PRP_EXECUTE_PROMPT "* ]] && _kick="${impl_prompt#$PRP_EXECUTE_PROMPT }"
+        agent_register impl "$id" "$impl_agent" "$impl_sid" impl "$PRP_EXECUTE_PROMPT" "$_kick" "${SUP_IMPL_EXTRA_ARGS[@]}"
         setopt pipefail
-        prd_pane_open "impl $id" "prd-impl-$(basename "$dirname")"
-        $IMPL_AGENT --session-id "prd-impl-$(basename "$dirname")" -p "$PRP_EXECUTE_PROMPT Execute the PRP for $(get_scope_name) $id. The PRP file is located at: $dirname/PRP.md. READ IT NOW." < /dev/null 2>&1 | tee "$agent_output_file"
+        prd_pane_open "impl $id" "$impl_sid"
+        # Tag the agent's process tree and watch it for hangs; the wall-clock
+        # watchdog (IMPL_TIMEOUT) is only the backstop behind that.
+        _agent_guard_begin "impl $id" "$impl_agent" "$impl_sid" "$agent_output_file" "$PRD_GUARD_TAG"
+        PI_AGENT_TIMEOUT="${SUP_IMPL_TIMEOUT:-$IMPL_TIMEOUT}" $impl_agent --session-id "$impl_sid" "${SUP_IMPL_EXTRA_ARGS[@]}" -p "$impl_prompt" < /dev/null 2>&1 | tee "$agent_output_file"
         agent_exit_status=$?
         unsetopt pipefail
+        _agent_guard_end $agent_exit_status
         prd_pane_close
         prd_protect_enforce "impl-${id//./}"
+
+        # The hang monitor stopped the agent on the supervisor's verdict.
+        if [[ "$GUARD_OUTCOME" == "restart" && "$SHUTDOWN_REQUESTED" != "true" ]] && (( hang_restarts < HANG_RESTART_MAX )); then
+            (( hang_restarts++ ))
+            print -P "%F{cyan}[HANG]%f Resuming $id in the same session with the supervisor's guidance (restart $hang_restarts/$HANG_RESTART_MAX)."
+            impl_prompt="$(_hang_resume_note "$GUARD_NOTE")
+
+You are executing the PRP for $(get_scope_name) $id ($dirname/PRP.md). When the work is complete and its tests pass, end with exactly {\"result\":\"success\"}; if you are genuinely blocked, end with {\"result\":\"issue\",\"message\":\"...\"} and explain."
+            continue
+        fi
+        if [[ -n "$GUARD_OUTCOME" && "$SHUTDOWN_REQUESTED" != "true" ]]; then
+            print -P "%F{red}[HANG]%f $id: agent stopped as hung ($GUARD_OUTCOME after $hang_restarts restart(s)) - marking as Failed"
+            _item_fail_note "$dirname" hang "Stopped by the hang monitor ($GUARD_OUTCOME; $hang_restarts restart(s) already tried). Supervisor's note: $GUARD_NOTE" "$agent_output_file"
+            CURRENT_PROCESSING_STATUS="Failed"
+            restore_tasks_json "Failed"
+            rm -f "$agent_output_file"
+            return 1
+        fi
 
         # Success - break out of retry loop
         if [[ $agent_exit_status -eq 0 ]]; then
@@ -4993,9 +6390,10 @@ $issue_feedback
             print -P "%F{red}[TIMEOUT]%f Almost always means it hung on a spawned subprocess (headless editor / test"
             print -P "%F{red}[TIMEOUT]%f runner) that never returned. The watchdog only reaps the direct agent process, so"
             print -P "%F{red}[TIMEOUT]%f that subprocess may STILL BE RUNNING AS AN ORPHAN — find & kill it (e.g. pkill -f nvim)."
-            print -P "%F{cyan}[TIMEOUT]%f Resume the stuck session to inspect/recover:  pi --resume prd-impl-$(basename "$dirname")"
+            print -P "%F{cyan}[TIMEOUT]%f Resume the stuck session to inspect/recover:  pi --resume $impl_sid"
             print -P "%F{cyan}[TIMEOUT]%f Partial work is preserved in the working tree. Marking $id Failed (not auto-retried);"
             print -P "%F{cyan}[TIMEOUT]%f after fixing the root cause, retry via:  tsk -f \"$TASKS_FILE\" next-failed --retry"
+            _item_fail_note "$dirname" watchdog "Killed by the wall-clock watchdog after ${SUP_IMPL_TIMEOUT:-$IMPL_TIMEOUT}s (exit 124). Session $impl_sid is resumable; partial work is in the working tree." "$agent_output_file"
             CURRENT_PROCESSING_STATUS="Failed"
             restore_tasks_json "Failed"
             rm -f "$agent_output_file"
@@ -5019,6 +6417,17 @@ $issue_feedback
         # - Output is very small (agent never started)
         # - No result JSON found (agent didn't complete its work)
         if [[ "$has_error_pattern" == "true" ]] || [[ "$output_size" -lt 500 ]] || [[ "$has_result_json" == "false" ]]; then
+            # With a supervisor, a run of "transient" failures is itself a
+            # finding (API/network down, agent crashing on start) — hand it over
+            # instead of retrying forever.
+            if supervisor_enabled && (( attempt >= ${TRANSIENT_RETRY_MAX:-6} )); then
+                print -P "%F{red}[FAILED]%f $id: $attempt consecutive agent failures (last exit $agent_exit_status, ${output_size}b output) - handing over to the supervisor"
+                _item_fail_note "$dirname" agent_unavailable "$attempt consecutive failed launches/runs (last exit $agent_exit_status, ${output_size}b of output, error pattern in output: $has_error_pattern, result JSON seen: $has_result_json). Looks like an API/network/tooling problem rather than an implementation problem." "$agent_output_file"
+                CURRENT_PROCESSING_STATUS="Failed"
+                restore_tasks_json "Failed"
+                rm -f "$agent_output_file"
+                return 1
+            fi
             print -P "%F{yellow}[RETRY]%f Agent failed (exit $agent_exit_status, ${output_size}b output, attempt $attempt). Retrying in ${delay}s..."
             sleep $delay
             ((attempt++))
@@ -5027,6 +6436,7 @@ $issue_feedback
 
         # Agent ran substantially but still failed - this is a real failure
         print -P "%F{red}[FAILED]%f Agent execution failed for $id (exit $agent_exit_status, ${output_size}b output) - marking as Failed"
+        _item_fail_note "$dirname" agent_error "Agent exited $agent_exit_status after substantial work (${output_size}b of output) and reported a result that was not success." "$agent_output_file"
         CURRENT_PROCESSING_STATUS="Failed"
         restore_tasks_json "Failed"
         rm -f "$agent_output_file"
@@ -5053,6 +6463,16 @@ $issue_feedback
     # Handle "issue" result - retry with feedback
     if [[ "$agent_reported_issue" == "true" ]]; then
         print -P "%F{yellow}[ISSUE]%f Agent reported an issue for $id"
+
+        # With a supervisor, IT decides what an "issue" needs (guidance and a
+        # resume, a fresh agent, a re-plan, a re-breakdown, a human) instead of
+        # the blanket "delete the PRP and re-research" below. PRP and status
+        # are left untouched for it.
+        if supervisor_enabled; then
+            _item_fail_note "$dirname" issue "The implementation agent reported: ${issue_message:-(no message; see output)}" "$agent_output_file"
+            rm -f "$agent_output_file"
+            return 4
+        fi
 
         # Track retry count
         local retry_file="$dirname/.issue_retry_count"
@@ -5108,8 +6528,6 @@ FEEDBACK_EOF
         return 2
     fi
 
-    rm -f "$agent_output_file"
-
     # Restore tasks.json from HEAD to undo any agent modifications to it
     # Agents should not modify tasks.json - only the orchestrator manages task status
     print -P "%F{cyan}[PROTECT]%f Restoring tasks.json (agents must not modify it directly)..."
@@ -5136,13 +6554,15 @@ FEEDBACK_EOF
             local verify_out=$(mktemp)
             prd_protect_snapshot
             setopt pipefail
-            prd_pane_open "impl $id (verify)" "prd-impl-$(basename "$dirname")"
-            $IMPL_AGENT --session-id "prd-impl-$(basename "$dirname")" -p "For $(get_scope_name) $id you modified files but did not emit a final result. Run this item's tests now. If they pass, output exactly: {\"result\":\"success\"}. If something is genuinely wrong, output: {\"result\":\"issue\",\"message\":\"...\"} and explain." < /dev/null 2>&1 | tee "$verify_out" >/dev/null
+            prd_pane_open "impl $id (verify)" "$impl_sid"
+            _agent_guard_begin "impl $id (verify)" "$impl_agent" "$impl_sid" "$verify_out"
+            PI_AGENT_TIMEOUT="${SUP_IMPL_TIMEOUT:-$IMPL_TIMEOUT}" $impl_agent --session-id "$impl_sid" -p "For $(get_scope_name) $id you modified files but did not emit a final result. Run this item's tests now. If they pass, output exactly: {\"result\":\"success\"}. If something is genuinely wrong, output: {\"result\":\"issue\",\"message\":\"...\"} and explain." < /dev/null 2>&1 | tee "$verify_out" >/dev/null
+            _agent_guard_end $?
             unsetopt pipefail
             prd_pane_close
             prd_protect_enforce "verify-${id//./}"
             if [[ "$SHUTDOWN_REQUESTED" == "true" ]]; then
-                rm -f "$verify_out"
+                rm -f "$verify_out" "$agent_output_file"
                 print -P "%F{yellow}[INTERRUPTED]%f Re-prompt interrupted for $id - rolling back to Planned"
                 restore_tasks_json "Planned"
                 return 130
@@ -5155,18 +6575,24 @@ FEEDBACK_EOF
                 rm -f "$dirname/.issue_retry_count" "$dirname/issue_feedback.md"
             else
                 print -P "%F{red}[FAILED]%f $id: agent changed files but could not confirm success on re-prompt - marking Failed"
-                rm -f "$verify_out"
+                cat "$verify_out" >> "$agent_output_file" 2>/dev/null
+                _item_fail_note "$dirname" unconfirmed "The agent changed files but never reported success, not even when re-prompted to run the tests and report." "$agent_output_file"
+                rm -f "$verify_out" "$agent_output_file"
                 CURRENT_PROCESSING_STATUS="Failed"
                 restore_tasks_json "Failed"
                 return 1
             fi
         else
             print -P "%F{red}[FAILED]%f No changes and no success signal for $id - marking as Failed and continuing"
+            _item_fail_note "$dirname" no_op "The agent finished (exit 0) without changing any file and without reporting success." "$agent_output_file"
+            rm -f "$agent_output_file"
             CURRENT_PROCESSING_STATUS="Failed"
             restore_tasks_json "Failed"
             return 1
         fi
     fi
+
+    rm -f "$agent_output_file"
 
     # Deterministic cleanup BEFORE smart_commit: move stray docs + ensure gitignore
     # so everything lands in ONE substance commit (no second cleanup commit). Skip
@@ -5205,6 +6631,12 @@ run_with_retry() {
 _run_with_retry_core() {
     local n=1
     local delay=5
+    # Hang guard (see _agent_guard_begin): tag + monitor every agent launch.
+    local _gtag="$PRD_GUARD_TAG" _gsid="" _gi _grestarts=0
+    PRD_GUARD_TAG=""
+    for (( _gi = 1; _gi < $#; _gi++ )); do
+        [[ "${@[_gi]}" == "--session-id" ]] && _gsid="${@[_gi+1]}"
+    done
 
     while true; do
         # Check shutdown before starting new attempt
@@ -5212,6 +6644,7 @@ _run_with_retry_core() {
             return 130
         fi
 
+        _agent_guard_begin "${_gsid:-$1}" "$1" "$_gsid" "$PRD_PANE_LOG" "$_gtag"
         # Run command directly
         if [[ -n "$PRD_PANE_LOG" ]]; then
             eval "${(q)@}" > "$PRD_PANE_LOG" 2>&1
@@ -5219,6 +6652,16 @@ _run_with_retry_core() {
         else
             eval "${(q)@}"
             local exit_status=$?
+        fi
+        _agent_guard_end $exit_status
+        if [[ -n "$GUARD_OUTCOME" && "$SHUTDOWN_REQUESTED" != "true" ]]; then
+            if [[ "$GUARD_OUTCOME" == "restart" ]] && (( _grestarts < HANG_RESTART_MAX )); then
+                (( _grestarts++ ))
+                print -P "%F{cyan}[HANG]%f Re-running ${_gsid:-$1} after a hang (restart $_grestarts/$HANG_RESTART_MAX)."
+                continue
+            fi
+            print -P "%F{red}[HANG]%f ${_gsid:-$1} stopped as hung ($GUARD_OUTCOME). Not retrying."
+            return 124
         fi
 
         # Success
@@ -5285,14 +6728,22 @@ _run_with_retry_stdin_core() {
     local tmp
     tmp=$(mktemp -t prd-prompt.XXXXXX) || { print -P "%F{red}[ERROR]%f mktemp failed"; return 1; }
     local n=1 delay=5
+    # Hang guard (see _agent_guard_begin). After a supervisor-ordered restart
+    # the supervisor's explanation is put in front of the original prompt.
+    local _gtag="$PRD_GUARD_TAG" _gsid="" _gi _grestarts=0 _gnote=""
+    PRD_GUARD_TAG=""
+    for (( _gi = 1; _gi < $#; _gi++ )); do
+        [[ "${@[_gi]}" == "--session-id" ]] && _gsid="${@[_gi+1]}"
+    done
     while true; do
         if [[ "$SHUTDOWN_REQUESTED" == "true" ]]; then rm -f "$tmp"; return 130; fi
         # Re-write the prompt every attempt. The temp file can vanish mid-run
         # (the agent or the system may clean /tmp), and once it's gone every
         # later retry fails forever with "no such file". Rewriting is cheap and
         # makes retries resilient regardless of why the file disappeared.
-        print -r -- "$prompt_text" > "$tmp"
+        print -r -- "${_gnote}${prompt_text}" > "$tmp"
         local exit_status
+        _agent_guard_begin "${_gsid:-$1}" "$1" "$_gsid" "${CAPTURE_STDOUT:-$PRD_PANE_LOG}" "$_gtag"
         if [[ -n "$CAPTURE_STDOUT" ]]; then
             # Optional opt-in capture: tee combined stdout+stderr to a file
             # while still streaming live. Used by the bug hunt so a report
@@ -5309,6 +6760,22 @@ _run_with_retry_stdin_core() {
         else
             eval "${(q)@}" < "$tmp"
             exit_status=$?
+        fi
+        _agent_guard_end $exit_status
+        if [[ -n "$GUARD_OUTCOME" && "$SHUTDOWN_REQUESTED" != "true" ]]; then
+            if [[ "$GUARD_OUTCOME" == "restart" ]] && (( _grestarts < HANG_RESTART_MAX )); then
+                (( _grestarts++ ))
+                _gnote="$(_hang_resume_note "$GUARD_NOTE")
+
+Your original instructions follow.
+
+"
+                print -P "%F{cyan}[HANG]%f Re-running ${_gsid:-$1} with the supervisor's guidance (restart $_grestarts/$HANG_RESTART_MAX)."
+                continue
+            fi
+            rm -f "$tmp"
+            print -P "%F{red}[HANG]%f ${_gsid:-$1} stopped as hung ($GUARD_OUTCOME). Not retrying."
+            return 124
         fi
         if [[ $exit_status -eq 0 ]]; then rm -f "$tmp"; return 0; fi
         # A watchdog timeout (exit 124) means the process was stuck; retrying
@@ -5349,13 +6816,21 @@ _run_agent_stdin_core() {
     local tmp
     tmp=$(mktemp -t prd-prompt.XXXXXX) || return 1
     print -r -- "$prompt_text" > "$tmp"
+    local _gtag="$PRD_GUARD_TAG" _gsid="" _gi
+    PRD_GUARD_TAG=""
+    for (( _gi = 1; _gi < $#; _gi++ )); do
+        [[ "${@[_gi]}" == "--session-id" ]] && _gsid="${@[_gi+1]}"
+    done
+    _agent_guard_begin "${_gsid:-$1}" "$1" "$_gsid" "$PRD_PANE_LOG" "$_gtag"
     if [[ -n "$PRD_PANE_LOG" ]]; then
         eval "${(q)@}" < "$tmp" > "$PRD_PANE_LOG" 2>&1
     else
         eval "${(q)@}" < "$tmp"
     fi
     local _s=$?
+    _agent_guard_end $_s
     rm -f "$tmp"
+    [[ -n "$GUARD_OUTCOME" && $_s -eq 0 ]] && _s=1
     return $_s
 }
 
@@ -5921,6 +7396,9 @@ Previous session directory: $PREV_SESSION_DIR
 "
 
     # Run delta PRD generation
+    agent_register delta "" "$BREAKDOWN_AGENT" "prd-delta-$(basename "$SESSION_DIR")" "" "" "$DELTA_PRD_GENERATION_PROMPT
+
+$PREVIOUS_SESSION_CONTEXT_PROMPT"
     PRD_PANE_LABEL="delta prd $(basename "$SESSION_DIR")" PRD_PANE_SESSION="prd-delta-$(basename "$SESSION_DIR")" run_with_retry_stdin "$DELTA_PRD_GENERATION_PROMPT
 
 $PREVIOUS_SESSION_CONTEXT_PROMPT" $BREAKDOWN_AGENT --session-id "prd-delta-$(basename "$SESSION_DIR")"
@@ -6053,6 +7531,7 @@ if [[ ! -f "$TASKS_FILE" ]]; then
     mkdir -p "$SESSION_DIR/architecture"
     # Always max thinking (xhigh) for breakdowns: decomposition + research
     # synthesis into Phase>Milestone>Task>Subtask needs the deepest reasoning.
+    agent_register breakdown "" "$BREAKDOWN_AGENT" "prd-breakdown-$(basename "$SESSION_DIR")" "" "" "$TASK_BREAKDOWN_PROMPT" --thinking xhigh
     PRD_PANE_LABEL="breakdown $(basename "$SESSION_DIR")" PRD_PANE_SESSION="prd-breakdown-$(basename "$SESSION_DIR")" run_with_retry_stdin "$TASK_BREAKDOWN_PROMPT" $BREAKDOWN_AGENT --thinking xhigh --session-id "prd-breakdown-$(basename "$SESSION_DIR")" --system-prompt "$TASK_BREAKDOWN_SYSTEM_PROMPT"
 
     # If file still doesn't exist, demand the agent write it
@@ -6086,7 +7565,7 @@ fi
 [[ ! -f "$TASKS_FILE" ]] && print -P "%F{red}[ERROR]%f $TASKS_FILE not found after breakdown. Agent failed to write file." && exit 1
 
 # Print current scope configuration
-print -P "%F{cyan}[CONFIG]%f Scope: %F{yellow}$SCOPE%f (Default: task)"
+print -P "%F{cyan}[CONFIG]%f Scope: %F{yellow}$SCOPE%f (Default: subtask)"
 [[ $BREAKDOWN_AGENT != "$AGENT" ]] && print -P "%F{cyan}[CONFIG]%f Breakdown agent: %F{yellow}$BREAKDOWN_AGENT%f"
 [[ "$PRD_TMUX_PANES_ON" == "true" ]] && print -P "%F{cyan}[CONFIG]%f tmux agent panes: %F{yellow}on%f (window $PRD_TMUX_WIN; disable with --no-tmux-panes)"
 print -P "%F{cyan}[CONFIG]%f Planning agent (glm-5.2): %F{yellow}$AGENT%f"
@@ -6095,6 +7574,24 @@ if [[ "$PARALLEL_RESEARCH" == "true" ]]; then
     print -P "%F{cyan}[CONFIG]%f Parallel research: %F{green}enabled%f"
 else
     print -P "%F{cyan}[CONFIG]%f Parallel research: %F{yellow}disabled%f"
+fi
+if [[ "$SUPERVISOR" == "true" ]] && ! supervisor_enabled; then
+    print -P "%F{yellow}[WARN]%f SUPERVISOR_AGENT '$SUPERVISOR_AGENT' is not a known agent wrapper — failure supervisor disabled for this run."
+fi
+if supervisor_enabled; then
+    print -P "%F{cyan}[CONFIG]%f Failure supervisor: %F{yellow}$SUPERVISOR_AGENT%f (woken on failure; up to $SUPERVISOR_MAX_ROUNDS interventions per item; disable: --no-supervisor)"
+else
+    print -P "%F{cyan}[CONFIG]%f Failure supervisor: %F{yellow}off%f"
+fi
+if [[ "$HANG_MONITOR" == "true" ]]; then
+    print -P "%F{cyan}[CONFIG]%f Hang monitor: %F{green}on%f (check every ${HANG_CHECK_INTERVAL}s; implementation hard limit ${IMPL_TIMEOUT}s; disable: --no-hang-monitor)"
+else
+    print -P "%F{cyan}[CONFIG]%f Hang monitor: %F{yellow}off%f (implementation watchdog ${IMPL_TIMEOUT}s)"
+fi
+if [[ "$MATTERMOST_WEBHOOK_URL" =~ '^https?://' ]]; then
+    print -P "%F{cyan}[CONFIG]%f Escalations: %F{green}Mattermost ping%f + ESCALATION.md in the item's dir"
+else
+    print -P "%F{cyan}[CONFIG]%f Escalations: ESCALATION.md only (MATTERMOST_WEBHOOK_URL not set)"
 fi
 [[ "$SKIP_BUG_FINDING" == "true" ]] && print -P "%F{cyan}[CONFIG]%f Bug finding: %F{yellow}skipped%f" || print -P "%F{cyan}[CONFIG]%f Bug finder agent: %F{yellow}$BUG_FINDER_AGENT%f"
 if [[ "$FOCUS_ONLY" == "true" ]]; then
@@ -6895,7 +8392,10 @@ if [[ "$SINGLE_SESSION" == "false" && -n "$SESSION_DIR" ]]; then
             # the commit could be orphaned/SIGHUP'd and the staged work lost.
             await_inflight_commit
 
-            # Re-exec to process the new session
+            # Re-exec to process the new session. Drop our own nesting marker
+            # first: it is exported, exec keeps the environment, and the guard
+            # at the top would otherwise reject the re-exec'd run as "nested".
+            [[ "$PRP_PIPELINE_RUNNING" == "$$" ]] && unset PRP_PIPELINE_RUNNING
             exec "$0" "$@"
         fi
     fi

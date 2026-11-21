@@ -1,0 +1,1382 @@
+.\" Manual page for run-prd.sh (the PRD -> PRP -> implementation pipeline).
+.\" View without installing:   man -l run-prd.1
+.\" Or from the script:        run-prd.sh --manual
+.\"
+.\" MAINTAINERS: this page documents the option parser in run-prd.sh
+.\" ("--- 3. Parameter Parsing ---") and every "${VAR:-default}" the script
+.\" reads. When you add a flag or env var there, add it here AND to usage()
+.\" at the top of run-prd.sh.
+.TH RUN-PRD 1 "2026-11-20" "ai-scripts" "PRD Pipeline Manual"
+.
+.SH NAME
+run-prd.sh, prd \- drive a PRD through task breakdown, research, implementation, validation and bug hunting with AI agents
+.
+.SH SYNOPSIS
+.SY run-prd.sh
+.RI [ options ]
+.YS
+.SY run-prd.sh
+.B task
+.RI [ tsk-arguments ...]
+.YS
+.SY run-prd.sh
+.B status
+.RI [ tsk-arguments ...]
+.YS
+.SY run-prd.sh
+.BR \-h | \-\-help | help
+.YS
+.SY run-prd.sh
+.BR \-\-manual | man
+.YS
+.PP
+Usually invoked through the shell aliases
+.B prd
+(z.ai agents) or
+.B prdc
+(Claude Code agents); see
+.BR ALIASES .
+.
+.SH DESCRIPTION
+.B run-prd.sh
+turns a Product Requirements Document
+.RB ( PRD.md
+in the current directory) into working code. It breaks the PRD into a
+hierarchical backlog
+(Phase \(-> Milestone \(-> Task \(-> Subtask),
+writes a Product Requirement Prompt
+.RB ( PRP.md )
+for each work item, has an implementation agent execute every PRP, commits
+each item, then runs a validation agent, a fixer agent, and a bug-hunting
+agent whose findings are fed back through the same pipeline as a bug-fix run.
+.PP
+All state lives on disk under
+.B plan/
+(see
+.BR FILES ),
+so every run is resumable: re-running the same command picks up exactly
+where the last run stopped.
+.PP
+Run it from the
+.B project root
+(the directory that contains
+.B PRD.md
+and
+.BR .git ).
+Paths such as
+.BR PRD_FILE ,
+.B PLAN_DIR
+and
+.B TASKS_FILE
+are resolved relative to the current directory.
+.
+.SH PIPELINE OVERVIEW
+A normal run (no mode options) executes these stages in order. Stages that
+have nothing to do are skipped.
+.TP 4
+.B 0. Staged-PRD check
+If the PRD (or any of its
+.B @include
+companion docs) has
+.I staged
+git changes, the
+.B CLASSIFIER_AGENT
+labels the diff COSMETIC or SUBSTANTIVE. COSMETIC: the latest session's
+.B prd_snapshot.md
+is refreshed so the edit does not trigger a delta. SUBSTANTIVE: the PRD
+files are unstaged (other staged files are left alone) so that the next
+stage handles them as a PRD change.
+.TP
+.B 1. Session resolution
+Picks or creates the session directory under
+.B PLAN_DIR
+(see
+.BR SESSIONS ).
+May ask an interactive question.
+.TP
+.B 2. Bug-fix auto-detect
+If the current session's latest
+.B bugfix/
+session still has actionable tasks, the whole run becomes a
+.I bug-fix resume
+(the bug-fix tasks are implemented, then validated; no new bug hunt).
+If the latest bug-fix session has a bug report but no
+.BR tasks.json ,
+its breakdown is generated first.
+.TP
+.B 3. Delta PRD / integration
+For a new delta session the
+.B BREAKDOWN_AGENT
+writes
+.B delta_prd.md
+describing only what changed. If you chose
+.I integrate
+at the PRD-changed prompt, the
+.B AGENT
+updates the existing
+.B tasks.json
+in place instead.
+.TP
+.B 4. Task breakdown (\[lq]PHASE 0\[rq])
+Only when the session has no
+.BR tasks.json .
+The
+.B BREAKDOWN_AGENT
+(always at
+.BR "\-\-thinking xhigh" )
+writes
+.B tasks.json
+and
+.BR architecture/ .
+IDs are then canonicalised (P1.M1.T1.S1 numbering, references rewritten),
+and the result is committed.
+.TP
+.B 5. Execution loop
+Walks the backlog in document order at the granularity set by
+.BR \-\-scope .
+For each item that is not already Complete:
+check dependencies \(-> research (the
+.B AGENT
+writes
+.IR item /PRP.md)
+\(-> implement (the
+.B IMPL_AGENT
+executes the PRP) \(-> verify \(-> commit (via
+.BR stagecoach ,
+in the background).
+An agent that reports an
+.I issue
+is sent back to research with feedback up to
+.B ISSUE_RETRY_MAX
+times, then the item is marked Failed.
+.IP
+By default the loop starts at the first item and
+.I closes every non-terminal item before advancing
+(the \[lq]no-gaps invariant\[rq]); Complete items are skipped instantly.
+.B \-\-focus\-only
+changes this.
+.IP
+.B Halts:
+the run exits 1 if
+.B ISSUE_STREAK_MAX
+consecutive items cannot be implemented (failure, exhausted issue retries,
+or a failed/missing dependency), or if any item is Failed when the loop ends.
+Validation never runs on top of known failures.
+.TP
+.B 6. Validation + fix
+The
+.B VALIDATION_AGENT
+writes
+.BR validate.sh ,
+.B validation_report.md
+and
+.BR validation_result.json .
+Unless that JSON says exactly
+.B hasIssues=false
+and
+.BR issueCount=0 ,
+the
+.B IMPL_AGENT
+runs as the fixer. The three files are copied into the session directory and
+removed from the working tree (kept in place if the fixer did not finish).
+A final commit follows unless the fixer failed.
+.TP
+.B 7. Bug hunt
+The
+.B BUG_FINDER_AGENT
+explores the implementation and must emit a JSON verdict
+.RB ( bug_hunt_result.json ).
+If it does not, the same agent session is nudged until it does.
+Bugs found: they are rendered to
+.B TEST_RESULTS.md
+and
+.B run-prd.sh
+re-runs itself with that report as the PRD, inside
+.BI bugfix/ NNN_hash /\fR,
+at
+.BR BUGFIX_SCOPE .
+Explicit clean verdict:
+.B bugfix/NO_ISSUES_FOUND.md
+is written. A missing or invalid verdict is never treated as clean.
+.TP
+.B 8. Session flow
+Unless
+.BR \-\-single\-session ,
+a delta queued during this run (prompt choice 2) is started immediately by
+re-executing the script with the same arguments.
+.
+.SH COMMANDS
+A command must be the
+.B first
+argument. Anything after it is passed through, not parsed as options.
+.TP
+.BR task " [" \fItsk-arguments\fR ...]
+Run the
+.BR tsk (1)
+task tool against the right
+.B tasks.json
+without having to type its path. The file is chosen as follows:
+the highest-numbered session in
+.B PLAN_DIR
+(default
+.BR plan );
+inside it, the
+.B tasks.json
+of the highest-numbered
+.B bugfix/
+session if one exists
+.RI ( regardless
+of whether it has work left), otherwise the session's own
+.BR tasks.json .
+The chosen file is printed to stderr, then
+.B tsk \-f
+.I file
+.I tsk-arguments
+is executed. If the first argument after
+.B task
+is
+.BR \-f ,
+everything is passed straight to
+.B tsk
+with no file selection.
+.IP
+Examples:
+.B run-prd.sh task status
+(progress summary),
+.B run-prd.sh task next
+(next actionable item),
+.B run-prd.sh task next-failed \-\-retry
+(reset the next Failed item to Planned),
+.B run-prd.sh task update P1.M2.T1.S3 Complete
+(set a status by hand).
+.TP
+.BR status " [" \fItsk-arguments\fR ...]
+Exact alias for
+.BR task .
+Note that
+.B run-prd.sh status
+alone runs
+.B tsk
+with
+.I no
+subcommand; use
+.B run-prd.sh status status
+or
+.B run-prd.sh task status
+for the summary.
+.TP
+.BR help ", " \-h ", " \-\-help
+Print the quick reference and exit 0. No side effects.
+.TP
+.BR man ", " \-\-manual
+Open this manual page and exit.
+.
+.SH OPTIONS
+Every long option that takes a value accepts both
+.BI \-\- opt = value
+and
+.BI \-\- opt " value" .
+Short options may be bundled
+.RB ( \-rv )
+and take their value as the next word
+.RB ( "\-s task" ).
+Options may appear in any order. Command-line options override the
+equivalent environment variable.
+Option parsing
+.B stops at the first word that is not an option:
+that word and
+.I everything after it
+are silently ignored (so
+.B "prd foo \-\-validate"
+runs a normal run). There are no positional arguments.
+An unknown option prints an error and a usage hint and exits 1.
+.
+.SS Granularity
+.TP
+.BI \-s " level" "\fR, \fP" \-\-scope= level
+Size of one work item: how much of the backlog gets one PRP, one
+implementation-agent run and one commit.
+.I level
+is one of
+.BR phase ,
+.BR milestone ,
+.BR task ,
+.B subtask
+(default
+.BR subtask ,
+env
+.BR SCOPE ).
+Any other value exits 1. This does not change the breakdown, which always
+produces all four levels. It also sets the
+.B \-s
+passed to
+.B tsk next
+when choosing the resume point.
+Bug-fix runs use
+.B BUGFIX_SCOPE
+instead.
+.
+.SS Start position (only meaningful with \-\-focus\-only)
+.TP
+.BI \-p " N" "\fR, \fP" \-\-phase= N
+.TQ
+.BI \-m " N" "\fR, \fP" \-\-milestone= N
+.TQ
+.BI \-t " N" "\fR, \fP" \-\-task= N
+.TQ
+.BI \-u " N" "\fR, \fP" \-\-subtask= N
+Starting phase / milestone / task / subtask number (1-based, the number in
+the ID: for
+.B P2.M1.T3.S2
+use
+.BR "\-p 2 \-m 1 \-t 3 \-u 2" ).
+Each defaults to 1.
+Each component is only compared when all the components above it match the
+start point; e.g.
+.B \-t 3
+alone means \[lq]in P1.M1, start at T3\[rq].
+.IP
+.B Important:
+these options only change where the loop starts when combined with
+.BR \-\-focus\-only .
+Without it, the loop always walks from P1 and they have no effect, apart from
+switching off auto-resume (which is also only used by
+.BR \-\-focus\-only ).
+.TP
+.B \-\-focus\-only
+Skip prefix closure: begin at the start position and leave any unfinished
+items before it untouched (the old jump-ahead behaviour). Start position:
+the
+.BR \-p / \-m / \-t / \-u
+values if any are given; otherwise
+.I auto-resume
+picks the item returned by
+.BI "tsk \-s " scope " next"\fR.
+Items after the start point are still processed in order.
+Env:
+.BR FOCUS_ONLY=true .
+.
+.SS Modes
+.TP
+.BR \-v ", " \-\-validate
+Skip delta generation, task breakdown and the execution loop; run
+.B validation + fix
+(stage 6) on the current session, then the
+.B bug hunt
+(stage 7). Requires an existing
+.BR tasks.json .
+If an unfinished bug-fix session exists, that is resumed instead, exactly as
+in a normal run.
+If the PRD changed since a
+.I completed
+session, that session is re-validated and the change is left pending for
+the next normal run. Env:
+.BR ONLY_VALIDATE=true .
+.TP
+.B \-\-bug\-hunt
+Run only the bug hunt (stage 7) and, if it finds bugs, the bug-fix
+sub-run. Validation is skipped. Requires the PRD and an existing
+.BR tasks.json .
+Takes priority over
+.BR \-\-validate .
+If an unfinished bug-fix session exists, it is resumed instead of starting
+a new hunt. Env:
+.BR ONLY_BUG_HUNT=true .
+.TP
+.B \-\-dry\-reconcile
+Print every non-terminal item (Planned, Researching, Ready, Implementing) in
+document order, i.e. the work a normal run would close, then exit 0.
+.B Not side-effect free:
+it runs after session resolution and after the task breakdown, so if the
+session has no
+.B tasks.json
+yet, or the PRD changed, those steps (and their prompts) happen first.
+Env:
+.BR DRY_RECONCILE=true .
+.TP
+.B \-\-skip\-bug\-finding
+Do not run the bug hunt. Env:
+.BR SKIP_BUG_FINDING=true .
+.IP
+.B WARNING:
+this is the same switch the script uses internally for bug-fix sub-runs, and
+it also enables
+.IR "direct-session mode" :
+if
+.B PLAN_DIR
+exists it is used
+.I as the session directory itself
+(no session resolution, no PRD-change detection, no protected-file set).
+With the default
+.B PLAN_DIR=plan
+this treats
+.B plan/
+as a session and will look for
+.BR plan/tasks.json ;
+if
+.B plan/
+does not exist yet the run exits with an error. Only use it with
+.B PLAN_DIR
+pointing at one specific session directory, e.g.
+.BR "PLAN_DIR=plan/003_1a2b3c4d5e6f run-prd.sh \-\-skip\-bug\-finding" .
+.
+.SS Sessions
+.TP
+.BI \-\-session= N
+Work on existing session number
+.I N
+.RB ( 3
+selects
+.BR plan/003_* )
+instead of the latest one. Skips all PRD-change detection for this run.
+If the session does not exist, the available sessions are listed and the
+run exits 1. Env:
+.BR TARGET_SESSION .
+.TP
+.BR \-\-single\-session ", " \-\-no\-auto\-flow
+Stay in one session. If the latest session is complete and the PRD is
+unchanged, offer the validation/bug-hunt prompt (or exit) instead of
+processing a queued delta; at the end of the run, do not start a delta
+queued during it. A PRD change found at startup after a
+.I completed
+session still creates a delta session. Env:
+.BR SINGLE_SESSION=true .
+.TP
+.B \-\-accept\-prd\-changes
+Treat PRD edits as already implemented: refresh the session's
+.B prd_snapshot.md
+(and cancel any queued delta) without creating a delta session.
+If the session is complete, exit 0 after syncing.
+If it is incomplete, continue it with the current tasks.
+No effect when the PRD has not changed or no session exists. Env:
+.BR ACCEPT_PRD_CHANGES=true .
+.TP
+.B \-\-adopt\-prd
+For an
+.I existing
+codebase that already implements
+.BR PRD.md .
+Creates the first session with a single, already-Complete stub task (no
+breakdown, no implementation), then runs validation and bug hunt.
+Later PRD edits produce normal delta sessions. Requires
+.B PRD_FILE
+to exist (exit 1 otherwise). Ignored with a warning if any session already
+exists. Env:
+.BR ADOPT_PRD=true .
+.TP
+.BI \-\-plan= file
+Use
+.I file
+as a
+.I standalone plan
+instead of a full-project PRD (for projects with no
+.BR PRD.md ).
+The plan is broken down directly; when it changes, a new
+.I plan session
+is created that uses the new plan as-is (no diff-based delta PRD).
+The path is recorded in the session's
+.BR .standalone_plan ,
+so later runs with no PRD file and no
+.B \-\-plan
+resume plan mode automatically. Exits 1 if
+.I file
+is missing or empty.
+An empty value
+.RB ( \-\-plan= )
+is ignored. Env:
+.BR PLAN_FILE .
+.
+.SS Performance
+.TP
+.BR \-r ", " \-\-parallel\-research
+While an item is being implemented, research (write the PRP for) the next
+.B RESEARCH_DEPTH
+items in the background. When the loop reaches a prefetched item it waits up
+to
+.B RESEARCH_TIMEOUT
+seconds for its PRP. Carried into bug-fix sub-runs. Env:
+.BR PARALLEL_RESEARCH=true .
+.
+.SS Failure handling
+.TP
+.B \-\-no\-supervisor
+Do not wake the failure supervisor (env
+.BR SUPERVISOR=false ).
+A failed item stays Failed, as before; its partial work is still set aside
+unless
+.BR QUARANTINE_FAILED=false .
+.TP
+.B \-\-no\-hang\-monitor
+Do not run the periodic hang checks (env
+.BR HANG_MONITOR=false ).
+The implementation watchdog then falls back to 3600 seconds.
+.TP
+.B \-\-halt\-on\-escalate
+Stop the whole run as soon as any item is escalated to a human (env
+.BR SUPERVISOR_HALT_ON_ESCALATE=true ).
+By default the run continues with items that do not depend on it.
+.
+.SS Display
+.TP
+.B \-\-tmux\-panes
+Force live agent viewer panes on (env
+.BR PRD_TMUX_PANES=on ).
+Inside tmux, every major agent call (breakdown, delta, research,
+implementation, validation, fixer, bug hunt) gets a read-only pane next to
+the pipeline pane, which closes when that call ends. Short helper calls
+(commits, cleanup, classifiers) get no pane.
+Forcing works even when the script is not running in a tmux pane, as long
+as a tmux server is reachable.
+.TP
+.B \-\-no\-tmux\-panes
+Disable viewer panes (env
+.BR PRD_TMUX_PANES=off ).
+The default,
+.BR auto ,
+turns them on whenever
+.B $TMUX
+and
+.B $TMUX_PANE
+are set.
+.
+.SS Help
+.TP
+.BR \-h ", " \-\-help
+Quick reference.
+.TP
+.B \-\-manual
+This page.
+.
+.SH FAILURE SUPERVISOR
+When an implementation attempt fails, the item is not simply marked Failed.
+A supervisor agent
+.RB ( SUPERVISOR_AGENT ,
+default
+.BR pizr ),
+which does not run otherwise, is woken with the evidence: the failed attempt's
+output, the PRP, the research, and the
+.B prd\-sv
+toolbox next to the script.
+.B prd\-sv
+gives condensed agent transcripts, live process trees, and
+.BR "prd\-sv ask" ,
+which messages the failed implementation agent, its research agent or the
+breakdown agent in their own sessions with their original wrappers. It re-invokes
+an agent from its saved kickoff prompt if the session is gone.
+.PP
+The supervisor classifies the failure (spec, research, implementation, tooling,
+constraints, hang, environment, network, credentials, breakdown, other), rates
+its severity, and writes one decision:
+.TP 13
+.B retry_same
+Resume the same agent session with guidance. It may first add minor,
+procedural amendments to the PRP under a \[lq]Supervisor Amendments\[rq]
+heading. An amendment larger than
+.B SUPERVISOR_PRP_MAX_DIFF
+changed lines is reverted and treated as a
+.BR replan .
+.TP
+.B retry_fresh
+Start a fresh agent session with a briefing. It can optionally use another
+wrapper from
+.BR SUPERVISOR_AGENT_POOL ,
+set the partial work aside first, and add grants: MCP servers (via
+.BR mcpp ),
+skills (via
+.BR skilldozer ;
+pi wrappers only) and a longer time budget.
+.TP
+.B replan
+The PRP is moved to
+.B supervisor/PRP.superseded.md
+and the item goes back to research with the diagnosis as feedback.
+.TP
+.B rebreakdown
+The breakdown agent re-creates the affected tasks in place. PRPs of changed
+items are retired, and the pipeline restarts on the new tree. This is limited
+to
+.B SUPERVISOR_REBREAKDOWN_MAX
+times per session.
+.TP
+.B escalate
+The item is marked Failed and its work is set aside.
+.B supervisor/ESCALATION.md
+is written, and the human is pinged when
+.B MATTERMOST_WEBHOOK_URL
+is a real http(s) URL (placeholders are ignored). Dependents named by the
+supervisor are recorded as real dependencies. The run then continues with
+independent items, or halts if the supervisor or
+.B \-\-halt\-on\-escalate
+says so.
+.PP
+After
+.B SUPERVISOR_MAX_ROUNDS
+interventions on one item in a run, or when the supervisor fails to produce a
+decision, the item is escalated. To resume after an escalation: fix the cause,
+optionally write
+.B supervisor/HUMAN_NOTES.md
+(handed to the supervisor and to the implementing agent), then run
+.BR "prd task next\-failed \-\-retry && prd" .
+.SS Dependents
+An item is never implemented while any of its dependencies is not Complete.
+At task, milestone and phase scope, the dependencies of every subtask inside
+the item count. A dependency inside a Failed parent counts as Failed.
+.SS Quarantine
+A failed attempt's changes outside
+.B plan/
+are moved out of the working tree into
+.BI refs/prd\-quarantine/ session / item\-time
+(stash format), so later items start from a clean tree and never commit them.
+Changes that were already present before the item started are left alone.
+Inspect a ref with
+.BR "git stash show \-p \-\-include\-untracked" " ref" ;
+restore it with
+.BR "git stash apply" " ref" .
+A retry of the item is told where earlier attempts live.
+.SS Hang monitor
+While an agent runs, every
+.B HANG_CHECK_INTERVAL
+seconds
+.B prd\-sv probe
+scores how likely it is to be stuck. The score is based on silence longer than
+.BR HANG_IDLE_MIN ,
+a tool call that has been open a long time, editors, pagers, REPLs,
+interactive git, watchers and foreground servers in the agent's process tree,
+and CPU use. Every process an agent starts is tagged
+.RB ( PRD_AGENT_TAG ),
+so its subprocesses can be found. Only a score of at least
+.B HANG_SCORE_MIN
+wakes the supervisor, which rules one of:
+.B wait
+(it is working),
+.B nudge
+(kill only the stuck subprocess),
+.B restart
+(stop the agent and resume its session with an explanation, up to
+.B HANG_RESTART_MAX
+times), or
+.B abort
+(full failure diagnosis).
+Because liveness is judged this way, the wall-clock implementation watchdog
+.B IMPL_TIMEOUT
+is only a backstop (default 14400 seconds). When an agent fails, its leftover
+processes are killed instead of being left as orphans.
+.
+.SH SESSIONS
+A session is one pass of the pipeline over one version of the PRD:
+.BI PLAN_DIR/ NNN _ hash /\fR,
+where
+.I NNN
+is a zero-padded counter and
+.I hash
+is the first 12 hex digits of the SHA-256 of the
+.I resolved
+PRD (the PRD with every
+.B @include
+expanded). The PRD as of the session's start is kept in
+.BR prd_snapshot.md ;
+comparing that snapshot with the current PRD is how changes are detected.
+.PP
+At startup the latest session is put into one of these states:
+.TP
+.B No sessions
+Session 001 is created and broken down from scratch (or adopted, with
+.BR \-\-adopt\-prd ).
+.TP
+.B PRD unchanged, session incomplete
+Resume it. If it is a delta session whose
+.B delta_prd.md
+was never written, regenerate that first.
+.TP
+.B PRD unchanged, session complete
+If a delta was queued for exactly the current PRD, create and run it.
+Otherwise ask:
+.RS
+.IP
+Start bug hunt / validation? [Y/n]
+.RE
+.IP
+This is a single-key read: only
+.B y
+or
+.B Y
+continues (to validation + bug hunt).
+.I Any other key, including Enter,
+exits 0 with \[lq]Nothing to do\[rq], despite the capital Y.
+The question is only asked when the bug hunt is enabled or
+.BR \-\-validate / \-\-bug\-hunt
+was given; otherwise the run exits 0 straight away.
+.TP
+.B PRD changed, session incomplete
+The changed component files are listed, then (unless
+.BR \-\-accept\-prd\-changes )
+you are asked:
+.RS
+.TP 4
+.B 1
+Integrate: the
+.B AGENT
+updates the current
+.B tasks.json
+to reflect the change; the snapshot is refreshed afterwards.
+.TP
+.B 2
+Finish this session first, then start a delta session for the change
+(queued in
+.BR .pending_delta_hash ;
+started automatically at the end of this run unless
+.BR \-\-single\-session ).
+.TP
+.B 3
+Ignore: the change is cosmetic or unrelated; only the snapshot is refreshed.
+.PP
+Anything else exits 1. Surrounding whitespace is ignored.
+.RE
+.TP
+.B PRD changed, session complete
+A new delta session
+.RI ( NNN +1)
+is created and processed (a plan session in
+.B \-\-plan
+mode). With
+.BR \-\-validate / \-\-bug\-hunt ,
+the completed session is reused instead and the change is left pending.
+.PP
+A session is
+.I complete
+when its
+.B tasks.json
+has no item in Planned, Researching, Ready or Implementing (Failed counts as
+terminal).
+.PP
+Task statuses, managed by
+.BR tsk (1):
+.B Planned \(-> Researching \(-> Ready \(-> Implementing \(-> Complete
+or
+.BR Failed .
+Items left in Researching without a PRP (an interrupted background research)
+are reset to Planned at startup, unless a start position
+.RB ( \-p / \-m / \-t / \-u )
+was given.
+.
+.SH PRD INCLUDES AND PROTECTED FILES
+A PRD can be split across files. Any token
+.BI @ path
+whose path is an existing file is replaced by that file's contents, anywhere
+on a line (including inside a table cell).
+.I path
+is relative to the directory of the
+.B main
+PRD file, whichever file the token appears in;
+.B ~
+and absolute paths also work.
+The
+.B @
+must start the line or follow a character that cannot be part of a path, so
+e-mail addresses are left alone; a token that does not name an existing file
+is left as written.
+Includes nest up to
+.B PRD_INCLUDE_MAX_DEPTH
+levels; cycles are reported on stderr and skipped.
+.PP
+The main PRD and every file it includes are
+.I protected
+(human-owned): agents are told they are read-only, a pi extension blocks
+writes to them when
+.B PRD_PROTECTED
+is set, and after every agent call any edit that slipped through is reverted
+and saved under
+.BR SESSION/spec_violations/ .
+Findings belong in the session's
+.B architecture/
+directory instead.
+.
+.SH OPTIONS VS ENVIRONMENT
+Every option has an environment-variable equivalent, and many settings exist
+only as environment variables. Set them for one run as a prefix:
+.PP
+.RS
+.nf
+IMPL_AGENT=pizr VALIDATION_TIMEOUT=10800 prd \-r
+.fi
+.RE
+.PP
+Boolean variables are on only when set to the exact string
+.BR true ;
+.BR 1 ,
+.B yes
+etc. are treated as false
+.RB ( PRD_TMUX_PANES
+is the exception).
+Options can only switch booleans on; to switch one off for a run, set the
+variable to
+.BR false .
+.
+.SH ENVIRONMENT
+.SS Options as variables
+.TP
+.B SCOPE
+.BR phase | milestone | task | subtask .
+Default
+.BR subtask .
+Same as
+.BR \-\-scope .
+.TP
+.B FOCUS_ONLY
+Default
+.BR false .
+Same as
+.BR \-\-focus\-only .
+.TP
+.B ONLY_VALIDATE
+Default
+.BR false .
+Same as
+.BR \-\-validate .
+.TP
+.B ONLY_BUG_HUNT
+Default
+.BR false .
+Same as
+.BR \-\-bug\-hunt .
+.TP
+.B DRY_RECONCILE
+Default
+.BR false .
+Same as
+.BR \-\-dry\-reconcile .
+.TP
+.B SKIP_BUG_FINDING
+Default
+.BR false .
+Same as
+.B \-\-skip\-bug\-finding
+(read its warning).
+.TP
+.B SINGLE_SESSION
+Default
+.BR false .
+Same as
+.BR \-\-single\-session .
+.TP
+.B TARGET_SESSION
+Default empty (latest session). Same as
+.BR \-\-session .
+.TP
+.B ACCEPT_PRD_CHANGES
+Default
+.BR false .
+Same as
+.BR \-\-accept\-prd\-changes .
+.TP
+.B ADOPT_PRD
+Default
+.BR false .
+Same as
+.BR \-\-adopt\-prd .
+.TP
+.B PLAN_FILE
+Default empty. Same as
+.BR \-\-plan .
+.TP
+.B PARALLEL_RESEARCH
+Default
+.BR false .
+Same as
+.BR \-\-parallel\-research .
+.TP
+.B PRD_TMUX_PANES
+.B auto
+(default),
+.BR on / true / yes / 1 ,
+or
+.BR off / false / no / 0 ;
+any other value means off. See
+.BR \-\-tmux\-panes .
+.
+.SS Files and paths
+.TP
+.B PRD_FILE
+The PRD, relative to the current directory. Default
+.BR PRD.md .
+Replaced by
+.B PLAN_FILE
+when that is set.
+.TP
+.B PLAN_DIR
+Where sessions live. Default
+.BR plan .
+Also read by the
+.B task
+command.
+.TP
+.B TASKS_FILE
+Default
+.BR tasks.json ,
+which means \[lq]the session's own
+.BR tasks.json \[rq].
+Any other value is used literally (relative to the current directory) for
+every stage.
+.TP
+.B STANDALONE_PLAN
+Default
+.BR false .
+Set automatically by
+.BR \-\-plan .
+Setting it by hand applies standalone-plan semantics to
+.B PRD_FILE
+itself.
+.TP
+.B PRD_INCLUDE_MAX_DEPTH
+Maximum
+.B @include
+nesting. Default
+.BR 10 .
+.
+.SS Agents
+Each value must be a
+.B single word
+naming a shell function, alias or executable that accepts the pi-style
+arguments the pipeline passes
+.RB ( \-p ,
+.BI \-\-session\-id " name"\fR,
+.BR \-\-no\-session ,
+.BI \-\-thinking " level"\fR,
+.BI \-\-system\-prompt " text"\fR)
+and reads the prompt from its last argument or from stdin.
+A multi-word value such as
+.B "pi \-p"
+fails with \[lq]command not found\[rq]; wrap it in a function instead.
+The wrappers are defined in
+.BR ~/.config/zsh/functions.zsh ,
+which the script sources at startup.
+.TP
+.B AGENT
+Default
+.BR piz .
+Research / PRP writing (including background research), mid-session task
+integration (prompt choice 1), post-breakdown file cleanup, and removal of
+validation artifacts.
+.TP
+.B BREAKDOWN_AGENT
+Default
+.BR pioa .
+Task breakdown (always called with
+.BR "\-\-thinking xhigh" )
+and delta-PRD generation.
+.TP
+.B IMPL_AGENT
+Default
+.BR pizf .
+Writes code: executes each PRP, answers the verify re-prompt, and runs as the
+post-validation fixer.
+.TP
+.B VALIDATION_AGENT
+Default
+.BR pizr .
+Final validation.
+.TP
+.B BUG_FINDER_AGENT
+Default
+.BR pizr .
+Bug hunt and the JSON-verdict nudges.
+.TP
+.B CLASSIFIER_AGENT
+Default
+.BR pizc .
+One-word COSMETIC/SUBSTANTIVE classification of staged PRD diffs. Should be
+a cheap, tool-less model.
+.TP
+.B FORCE_AGENT
+Deprecated; read but unused.
+.
+.SS Time limits and retries
+All times are in seconds.
+.TP
+.B PI_AGENT_TIMEOUT
+Read by the agent wrappers, not by the script: watchdog per agent call.
+Default
+.B 3600
+(set in
+.BR functions.zsh );
+.B 0
+disables it. Exit 124 means the watchdog killed the agent; such calls are not
+retried.
+.TP
+.B PI_AGENT_KILL_AFTER
+Read by the wrappers: grace period between SIGTERM and SIGKILL. Default
+.BR 30 .
+.TP
+.B VALIDATION_TIMEOUT
+Watchdog for the validation agent only (overrides
+.BR PI_AGENT_TIMEOUT ).
+Default
+.B 7200
+(2 h).
+.TP
+.B FIX_TIMEOUT
+Watchdog for the post-validation fixer only. Default
+.B 14400
+(4 h).
+.TP
+.B RESEARCH_DEPTH
+How many items ahead
+.B \-r
+researches. Default
+.BR 2 ;
+.B 1
+is a single prefetch slot.
+.TP
+.B RESEARCH_TIMEOUT
+How long to wait for a background-researched PRP before giving up on it.
+Default
+.B 1800
+(30 min).
+.TP
+.B ISSUE_RETRY_MAX
+How many times an item whose implementation agent reports an
+.I issue
+is re-researched with feedback before it is marked Failed. Default
+.BR 3 .
+.TP
+.B ISSUE_STREAK_MAX
+Consecutive non-implementable items (failure, exhausted issue retries, or a
+failed/missing dependency) that halt the run. Waiting on a not-yet-done
+dependency does not count. Default
+.BR 3 .
+.TP
+.B COMMIT_RETRY_MAX
+Attempts for a
+.B stagecoach
+commit that times out. Default
+.BR 5 .
+.TP
+.B COMMIT_RETRY_DELAY
+First commit-retry back-off; doubles per attempt, capped at 120. Default
+.BR 10 .
+.
+.SS Bug-fix runs
+.TP
+.B BUGFIX_SCOPE
+Scope used for bug-fix sub-runs. Default
+.BR subtask .
+.TP
+.B BUG_RESULTS_FILE
+Default
+.BR TEST_RESULTS.md .
+Only used to name the report when resuming an interrupted bug-fix breakdown;
+the bug-hunt stage always writes
+.BR bugfix/ \fINNN_hash\fP /TEST_RESULTS.md .
+Leave unset.
+.
+.SS Read from the environment
+.TP
+.B TMUX ", " TMUX_PANE
+Set by tmux; decide whether
+.B PRD_TMUX_PANES=auto
+turns panes on.
+.TP
+.B PI_CODING_AGENT_DIR
+Where pi keeps its session files (default
+.BR ~/.pi/agent );
+the viewer panes tail them.
+.TP
+.B PI_MODEL
+Read by the
+.B piz*
+wrappers to override their model.
+.
+.SS Internal (set by the script; do not set)
+.BR PRP_PIPELINE_RUNNING
+(nested-run guard: a run started from inside an agent is refused),
+.BR PRD_PROTECTED ,
+.BR PRD_PROTECTED_REDIRECT ,
+.BR PRD_INCLUDE_MARKERS ,
+.BR PRD_PANE_LABEL ,
+.BR PRD_PANE_SESSION ,
+.BR PRD_PANE_JSON ,
+.BR CAPTURE_STDOUT ,
+.BR CURRENT_SESSION_NUM ,
+.BR BUGFIX_NUM ,
+.BR FIX_INCOMPLETE ,
+.BR GET_STATUS_WARNED .
+Bug-fix sub-runs are started with
+.BR SKIP_BUG_FINDING=true ,
+.BR PLAN_DIR =\fIbugfix-session\fP,
+.BR PRD_FILE =\fIits TEST_RESULTS.md\fP
+and
+.BR SCOPE=$BUGFIX_SCOPE .
+.
+.SH FILES
+.TP
+.B prd\-sv
+Supervisor toolbox, next to run-prd.sh (needs python3). Without it the hang
+monitor is disabled.
+.TP
+.BI refs/prd\-quarantine/ session / item\-time
+Partial work of failed attempts (see FAILURE SUPERVISOR).
+.TP
+.BI plan/ NNN_hash /agents/
+Registry of every agent launched in the session: wrapper, session id,
+kickoff prompt.
+.TP
+.BI plan/ NNN_hash / item /supervisor/
+Failed-attempt logs, decision_N.json, PRP amendment diffs, quarantine_refs,
+ESCALATION.md, HUMAN_NOTES.md.
+.TP
+.BI plan/ NNN_hash /supervisor/hang/
+Hang probes, triage prompts and verdicts.
+.TP
+.B PRD.md
+The requirements (or
+.B PLAN_FILE
+/
+.BR PRD_FILE ).
+Never edited by the pipeline.
+.TP
+.BI plan/ NNN_hash /
+One session. Contains:
+.RS
+.TP 22
+.B prd_snapshot.md
+Resolved PRD at session start; the change-detection baseline.
+.TQ
+.B prd_manifest.txt
+Per-file hashes of the PRD and its includes, used to name the changed file.
+.TQ
+.B prd_index.txt
+.B mdsel
+section index of the PRD.
+.TQ
+.B tasks.json
+The backlog
+.RB ( tsk (1)
+format).
+.TQ
+.B architecture/
+Research and findings from breakdown and agents.
+.TQ
+.B docs/
+Stray Markdown files moved out of the project root.
+.TQ
+.IR ITEM /
+Per-item directory, e.g.
+.B P1M2T1S3/
+(dots removed). Holds
+.BR PRP.md ,
+.BR research/ ,
+and after an issue
+.B issue_feedback.md
+and
+.BR .issue_retry_count .
+.TQ
+.BR delta_from.txt ", " delta_prd.md
+Delta sessions: parent session number and the generated delta PRD.
+.TQ
+.B .pending_delta_hash
+A delta queued by prompt choice 2.
+.TQ
+.B .standalone_plan
+Plan path, for
+.B \-\-plan
+sessions.
+.TQ
+.B .adopted
+Timestamp, for
+.B \-\-adopt\-prd
+sessions.
+.TQ
+.BR validation_report.md ", " validation_result.json ", " validate.sh
+Preserved validation output.
+.TQ
+.B spec_violations/
+Reverted agent edits to protected PRD files.
+.TQ
+.BI bugfix/ NNN_hash /
+One bug hunt:
+.BR bug_hunt_result.json ,
+.B TEST_RESULTS.md
+(when bugs were found),
+.BR bug-hunt-transcript.log ,
+and its own
+.B tasks.json
+and item directories.
+.TQ
+.B bugfix/NO_ISSUES_FOUND.md
+Written on an explicit clean verdict. Delete it to force another hunt.
+.RE
+.TP
+.BR validate.sh ", " validation_report.md ", " validation_result.json
+Written to the project root during validation, then moved (see stage 6).
+.TP
+.B ~/.config/zsh/functions.zsh ", " ~/.config/zsh/aliases.zsh
+Sourced at startup; define the agent wrappers.
+.TP
+.B ~/.cache/prd-pipeline/prd-pane-view.py
+tmux viewer, written by the script on demand.
+.TP
+.B /tmp/prd-prompt.*
+Prompt temp files; stale ones are removed at startup.
+.
+.SH INTERRUPTING
+.TP
+.B First Ctrl+C
+Graceful: the current item finishes (or is rolled back to a resumable
+state), background research is stopped, and the run exits 0.
+.TP
+.B Second Ctrl+C
+Kills the current agent and background research immediately; exits 130.
+.PP
+Either way, re-running the same command resumes. Items marked Complete on
+disk but never committed are committed on the next run.
+.
+.SH EXIT STATUS
+.TP
+.B 0
+Finished; nothing to do; a mode that exits early
+.RB ( \-\-dry\-reconcile ,
+.B \-\-accept\-prd\-changes
+on a complete session, declining the validation prompt); graceful Ctrl+C.
+.TP
+.B 1
+Error (bad scope, missing PRD/plan/session/tasks, failed breakdown or delta,
+invalid prompt choice, unknown option, nested run) or a
+.B HALT
+(non-implementation streak, or Failed items after the loop).
+.TP
+.B 124
+Validation agent killed by its watchdog (other non-zero validation exit codes
+are passed through the same way).
+.TP
+.B 130
+Forced exit (second Ctrl+C).
+.
+.SH EXAMPLES
+.TP
+.B prd
+Normal run: resume or start, implement, validate, hunt bugs.
+.TP
+.B prd \-r
+Same, with background research two items ahead.
+.TP
+.B prd \-s task
+One PRP and one implementation run per task rather than per subtask.
+.TP
+.B prd \-\-focus\-only \-p 2 \-m 1 \-t 3
+Start at P2.M1.T3, ignoring anything unfinished before it.
+.TP
+.B prd \-\-focus\-only
+Jump to the next actionable item according to
+.BR "tsk next" .
+.TP
+.B prd \-v
+Re-validate the current session (then bug hunt).
+.TP
+.B prd \-\-bug\-hunt
+Only hunt for bugs (and fix what is found).
+.TP
+.B prd \-\-dry\-reconcile
+List the unfinished items a run would close.
+.TP
+.B prd \-\-accept\-prd\-changes
+PRD edits only document finished work; update the baseline, no delta.
+.TP
+.B prd \-\-session=2
+Go back to session 002.
+.TP
+.B prd \-\-plan=docs/refactor\-plan.md
+Run a standalone plan in a project with no PRD.md.
+.TP
+.B prd \-\-adopt\-prd
+Bring an existing codebase under the pipeline after writing its PRD.
+.TP
+.B prd task status
+Progress summary of the active task file.
+.TP
+.B prd task next\-failed \-\-retry
+Reset the next Failed item to Planned, then re-run
+.BR prd .
+.TP
+.B IMPL_AGENT=pizr prd
+Use the stronger model for implementation.
+.TP
+.B PI_AGENT_TIMEOUT=7200 FIX_TIMEOUT=21600 prd \-v
+Longer watchdogs for a heavy project.
+.
+.SH ALIASES
+Defined in
+.BR ~/.config/zsh/aliases.zsh :
+.TP
+.B prd
+.B hyprwait run-prd.sh
+(z.ai agents, the defaults above).
+.TQ
+.B prdoit
+Same as
+.BR prd .
+.TP
+.B prdc
+Claude Code agents:
+.BR BREAKDOWN_AGENT=ccf ,
+.BR AGENT=cco ,
+.BR BUG_FINDER_AGENT=cco ,
+.BR IMPL_AGENT=ccs ,
+.BR CLASSIFIER_AGENT=cch .
+.B VALIDATION_AGENT
+stays at its default.
+.
+.SH REQUIREMENTS
+.BR zsh ,
+.BR git ,
+.BR jq ,
+.BR python3 ,
+.B envsubst
+(gettext),
+.BR sha256sum ,
+.BR tsk ,
+.BR stagecoach ,
+and the agent CLIs the wrappers call
+.RB ( pi ,
+.BR claude ).
+Optional:
+.B mdsel
+(lets each item see only its relevant PRD sections; without it the full PRD
+is used),
+.B tmux
+(viewer panes),
+.B timeout
+(coreutils; the wrappers' watchdog).
+.
+.SH CAVEATS
+.IP \(bu 2
+.BR \-p / \-m / \-t / \-u
+do nothing without
+.BR \-\-focus\-only .
+.IP \(bu
+.B \-\-skip\-bug\-finding
+switches to direct-session mode; see its warning.
+.IP \(bu
+The \[lq]Start bug hunt / validation? [Y/n]\[rq] prompt treats Enter as
+.BR no .
+.IP \(bu
+.B \-\-dry\-reconcile
+can trigger session creation and a task breakdown before it lists anything.
+.IP \(bu
+Parsing stops at the first non-option word and silently drops the rest, so
+a typo such as
+.B "prd scope=task \-r"
+(missing
+.BR \-\- )
+runs with default settings and no
+.BR \-r .
+.
+.IP \(bu
+The supervisor runs read-only commands and messages agents, but it is still an
+agent with tools; the orchestrator reverts any change it makes to tasks.json
+and enforces the PRP-amendment size limit. It does not sandbox other files.
+.
+.SH SEE ALSO
+.BR tsk (1),
+.BR git (1),
+.BR tmux (1),
+.BR jq (1)
