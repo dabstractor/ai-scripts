@@ -144,6 +144,15 @@ writes
 executes the PRP) \(-> verify \(-> commit (via
 .BR stagecoach ,
 in the background).
+The verify step is the orchestrator's
+.I check\-in:
+when an implementation changed files but emitted no final
+{"result": ...} verdict, the agent is re\-prompted to run the item's checks
+and report. Check\-ins are patient (see
+.BR VERIFY_GRACE " and " VERIFY_ATTEMPTS ):
+the verdict is accepted from the stdout capture, the agent's session file,
+or the progress\-marker log, and an attempt only dies after total silence \(em
+long check runs on slow machines are normal, not hangs.
 An agent that reports an
 .I issue
 is sent back to research with feedback up to
@@ -621,14 +630,14 @@ and never blocks the run. An empty
 .B SUPERVISOR_SUMMARY_AGENT
 disables the handoff;
 .B SUPERVISOR_SUMMARY_TIMEOUT
-(default 300s) is its watchdog. Summarization is lazy by default \- launched
-only when the next supervisor session is invoked, so a summary nobody needs
-is never written \- but with
-.B SUPERVISOR_SUMMARY_EAGER
-(default false) a session is summarized the moment its item's supervision
-ends, so the summary is already on disk before the next supervisor (in this
-run or the next) needs it. Background summarizers serialize; either way the
-summarizer never holds up the pipeline.
+(default 300s) is its watchdog. A session is summarized the moment its
+item's supervision ends
+(\fBSUPERVISOR_SUMMARY_EAGER\fP,
+default true), so the summary is already on disk before the next supervisor
+(in this run or the next) needs it; set it false to make summarization lazy
+\- launched only when the next supervisor session is invoked, so a summary
+nobody needs is never written. Background summarizers serialize; either way
+the summarizer never holds up the pipeline.
 .PP
 The supervisor holds deliberately broader authority than the grunt-work
 agents it supervises. The strict read-only rules (never touch anything under
@@ -764,7 +773,9 @@ While an agent runs, every
 seconds
 .B prd\-sv probe
 scores how likely it is to be stuck. The score is based on silence longer than
-.BR HANG_IDLE_MIN ,
+.BR HANG_IDLE_MIN
+(default 900 seconds \(em one full slow\-machine check run: the session file
+cannot move while a long test command is open),
 a tool call that has been open a long time, editors, pagers, REPLs,
 interactive git, watchers and foreground servers in the agent's process tree,
 and CPU use. Every process an agent starts is tagged
@@ -1152,13 +1163,33 @@ Read by the wrappers: grace period between SIGTERM and SIGKILL. Default
 Watchdog for the validation agent only (overrides
 .BR PI_AGENT_TIMEOUT ).
 Default
-.B 7200
-(2 h).
+.B 10800
+(3 h; check gates alone range from minutes on a fast desktop to 15+ minutes
+on a laptop, and a false kill here aborts the whole run at the very end).
 .TP
 .B FIX_TIMEOUT
 Watchdog for the post-validation fixer only. Default
 .B 14400
 (4 h).
+.TP
+.B VERIFY_GRACE
+Check-in patience, in seconds: after a verify re-prompt ends without a final
+{"result": ...} verdict, the orchestrator keeps polling the stdout capture,
+the agent's session file, and
+.I <item>/supervisor/verify\-progress.log
+for a late verdict. Movement of the marker log or session file resets the
+silence clock \(em only
+.B VERIFY_GRACE
+seconds of total silence end an attempt (hard-capped at 5x per attempt so an
+orphaned marker-writer cannot spin the wait forever). Default
+.BR 180 .
+.TP
+.B VERIFY_ATTEMPTS
+How many check-in re-prompts an item gets before it is marked
+\(lqunconfirmed\(rq Failed. Hang-monitor restarts come on top (bounded by
+.BR HANG_RESTART_MAX ).
+Default
+.BR 3 .
 .TP
 .B SUPERVISOR_SUMMARY_TIMEOUT
 Watchdog for the supervisor handoff summarizer. Default
@@ -1166,12 +1197,12 @@ Watchdog for the supervisor handoff summarizer. Default
 .TP
 .B SUPERVISOR_SUMMARY_EAGER
 Default
-.BR false .
-When true, a supervisor session is summarized in the background the moment
-its item's supervision ends (rather than only when the next supervisor
-session is invoked), so the next supervisor starts with the summary already
-in the handoff file. Costs one summarizer call per supervised item even when
-no successor ever reads it.
+.BR true .
+A supervisor session is summarized in the background the moment its item's
+supervision ends (rather than only when the next supervisor session is
+invoked), so the next supervisor starts with the summary already in the
+handoff file. Set false for lazy summarization. Costs one summarizer call
+per supervised item even when no successor ever reads it.
 .TP
 .B RESEARCH_DEPTH
 How many items ahead
@@ -1184,8 +1215,8 @@ is a single prefetch slot.
 .B RESEARCH_TIMEOUT
 How long to wait for a background-researched PRP before giving up on it.
 Default
-.B 1800
-(30 min).
+.B 3600
+(60 min).
 .TP
 .B ISSUE_RETRY_MAX
 How many times an item whose implementation agent reports an

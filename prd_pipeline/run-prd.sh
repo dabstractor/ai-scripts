@@ -117,15 +117,19 @@ PATHS
 LIMITS  (seconds / counts)
   PI_AGENT_TIMEOUT=3600  per-agent watchdog (read by the wrappers; 0 = off)
   PI_AGENT_KILL_AFTER=30 SIGTERM -> SIGKILL grace (wrappers)
-  VALIDATION_TIMEOUT=7200    watchdog for validation
+  VALIDATION_TIMEOUT=10800   watchdog for validation (3 h)
   FIX_TIMEOUT=14400      watchdog for the fixer
+  VERIFY_GRACE=180       check-in patience: seconds a verify re-prompt keeps
+                         polling for a late verdict (marker/session movement
+                         resets the clock; only total silence ends an attempt).
+                         VERIFY_ATTEMPTS=3 re-prompts before "unconfirmed"
   RESEARCH_DEPTH=2       items researched ahead with -r
-  RESEARCH_TIMEOUT=1800  max wait for a background PRP
+  RESEARCH_TIMEOUT=3600  max wait for a background PRP
   ISSUE_RETRY_MAX=3      re-research attempts after an agent "issue"
   ISSUE_STREAK_MAX=3     consecutive unimplementable items -> HALT
   IMPL_TIMEOUT=14400     hard limit for one implementation run (3600 when the
                          hang monitor or supervisor is off; PI_AGENT_TIMEOUT wins)
-  HANG_CHECK_INTERVAL=600  hang check period;  HANG_IDLE_MIN=240 silence that counts
+  HANG_CHECK_INTERVAL=600  hang check period;  HANG_IDLE_MIN=900 silence that counts
   HANG_SCORE_MIN=50      suspicion score that wakes the supervisor
   HANG_RESTART_MAX=2     hang restarts per agent run;  HANG_TRIAGE_TIMEOUT=900
   SUPERVISOR_MAX_ROUNDS=3    interventions per item before escalating
@@ -526,7 +530,7 @@ SUPERVISOR_SUMMARY_TIMEOUT="${SUPERVISOR_SUMMARY_TIMEOUT:-300}"
 # supervisor (this run or the next) starts with the summary already on disk
 # instead of racing it. Background summarizers serialize; either way nothing
 # ever blocks the pipeline.
-SUPERVISOR_SUMMARY_EAGER="${SUPERVISOR_SUMMARY_EAGER:-false}"
+SUPERVISOR_SUMMARY_EAGER="${SUPERVISOR_SUMMARY_EAGER:-true}"
 # Per-run uniqueness for supervisor session ids (see supervise_failure).
 PRD_SUP_RUN_TAG="$(date +%Y%m%d%H%M%S)-$$"
 # Wrappers a supervisor may hand a retry to (space-separated function names).
@@ -539,7 +543,13 @@ QUARANTINE_FAILED="${QUARANTINE_FAILED:-true}"
 # is stuck; only a suspicious score wakes the supervisor to judge it.
 HANG_MONITOR="${HANG_MONITOR:-true}"
 HANG_CHECK_INTERVAL="${HANG_CHECK_INTERVAL:-600}"
-HANG_IDLE_MIN="${HANG_IDLE_MIN:-240}"
+# Silence that counts as suspicious. A check run (typecheck, test suite, make
+# check) legitimately takes 3-5 min on a fast box and 15+ min on a slow one,
+# and the session file CANNOT move while a long tool call is open (the result
+# is only appended when the command returns). The idle threshold must exceed
+# one full slow-machine check run, or every long test run scores suspicious
+# and wakes the supervisor to judge a perfectly healthy agent.
+HANG_IDLE_MIN="${HANG_IDLE_MIN:-900}"
 HANG_SCORE_MIN="${HANG_SCORE_MIN:-50}"
 HANG_RESTART_MAX="${HANG_RESTART_MAX:-2}"
 HANG_TRIAGE_TIMEOUT="${HANG_TRIAGE_TIMEOUT:-900}"
@@ -2054,10 +2064,13 @@ BUG_RESULTS_FILE="${BUG_RESULTS_FILE:-TEST_RESULTS.md}"
 BUGFIX_SCOPE="${BUGFIX_SCOPE:-subtask}"
 SKIP_BUG_FINDING="${SKIP_BUG_FINDING:-false}"
 
-# Validation can legitimately run ~2 h (full test suites, deep analysis), so it
-# gets its own watchdog budget - overriding PI_AGENT_TIMEOUT for the validation
-# call only. Bump via the env var if a particular validation needs even longer.
-VALIDATION_TIMEOUT="${VALIDATION_TIMEOUT:-7200}"
+# Validation can legitimately run ~2-3 h (full test suites, deep analysis), so
+# it gets its own watchdog budget - overriding PI_AGENT_TIMEOUT for the
+# validation call only. Check gates alone vary from 3-5 min (24-thread
+# desktop) to 15+ min (laptop), and validation runs many of them plus E2E
+# scenarios; a false watchdog kill here aborts the whole run at the very end,
+# so the default errs roomy. Bump via the env var if a run needs even longer.
+VALIDATION_TIMEOUT="${VALIDATION_TIMEOUT:-10800}"
 
 # The validation-driven fixer re-runs lint/typecheck/the full test suite and
 # rebuilds while iterating on EVERY reported issue — strictly more work than
@@ -2065,6 +2078,25 @@ VALIDATION_TIMEOUT="${VALIDATION_TIMEOUT:-7200}"
 # projects' unit suites alone take 5+ minutes per run; a fixer looping over 250+
 # failures needs the headroom.) Default 4h; bump via the env var for heavy runs.
 FIX_TIMEOUT="${FIX_TIMEOUT:-14400}"
+
+# --- Check-in (verify re-prompt) patience -----------------------------------
+# When an implementation run changes files but emits no final {"result": ...}
+# verdict, the orchestrator CHECKS IN: it re-prompts the same agent session to
+# run the item's checks and report. While a check runs (3-5 min fast box,
+# 15+ min laptop) the agent physically cannot print anything, so the check-in
+# is deliberately patient:
+#   VERIFY_ATTEMPTS  total re-prompts before an item is marked "unconfirmed"
+#                    (hang-monitor restarts come on top, bounded by
+#                    HANG_RESTART_MAX as for the main implementation run).
+#   VERIFY_GRACE     seconds to keep polling for a late verdict after a
+#                    re-prompt ends - across the stdout capture, the agent's
+#                    session file and the progress-marker log (<item>/
+#                    supervisor/verify-progress.log). Marker/session movement
+#                    resets the clock: only TOTAL silence for this long ends
+#                    an attempt. Hard-capped at 5x per attempt so an orphaned
+#                    marker-writer cannot spin the wait forever.
+VERIFY_GRACE="${VERIFY_GRACE:-180}"
+VERIFY_ATTEMPTS="${VERIFY_ATTEMPTS:-3}"
 
 # Issue retry configuration
 # When an agent returns "result": "issue", we retry with feedback up to this many times
@@ -4801,7 +4833,7 @@ start_background_research() {
 wait_for_background_research() {
     local id=$1
     local elapsed=0
-    local max_wait=${RESEARCH_TIMEOUT:-1800}  # 30 min max for hung processes
+    local max_wait=${RESEARCH_TIMEOUT:-3600}  # 60 min max for hung processes
     local dirname="${RESEARCH_DIRNAMES["$id"]}"
 
     # Not queued in any active supervisor - nothing to wait for.
@@ -5540,6 +5572,68 @@ _item_fail_note() {
         cp -f "$4" "$ITEM_FAIL_LOG" 2>/dev/null || ITEM_FAIL_LOG=""
     fi
     return 0
+}
+
+# Scan for the agent's final {"result": "success"|"issue"} verdict across every
+# durable record of a run: stdout captures AND pi session files. WHY not a
+# plain grep: (a) a pretty-printed verdict can split "result": and "success"
+# across lines, and (b) session JSONL stores message text escaped
+# ({\"result\":\"success\"}), so the byte pattern differs from stdout's. Text is
+# extracted from JSONL entries and scanned whole; the key must be quoted
+# (plain prose "result: success" does not count - the contract demands JSON).
+# Files are scanned in argument order and the FIRST file containing a verdict
+# wins (within a file the LAST match wins - the agent's final word): pass the
+# newest capture first so a stale verdict in a resumed session file can never
+# override this run's answer.
+# Stdout: "success" or "issue"; returns 1 when no verdict exists anywhere.
+# Usage: verify_verdict_scan <file>...
+verify_verdict_scan() {
+    (( $# )) || return 1
+    python3 - "$@" <<'PYEOF'
+import json, re, sys
+pat = re.compile(r"['\"\\]+result['\"\\]*\s*:\s*['\"\\]*(success|issue)\b", re.I)
+
+def file_verdict(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            raw = fh.read()
+    except OSError:
+        return ""
+    if not raw:
+        return ""
+    texts = [raw]
+    for line in raw.splitlines():          # pi session file: JSONL entries
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            entry = json.loads(line)
+        except Exception:
+            continue
+        msg = entry.get("message") if isinstance(entry, dict) else None
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            texts += [b.get("text", "") for b in content
+                      if isinstance(b, dict) and b.get("type") == "text"
+                      and isinstance(b.get("text"), str)]
+        elif isinstance(content, str):
+            texts.append(content)
+    found = ""
+    for t in texts:
+        m = pat.search(t)
+        if m:
+            found = m.group(1).lower()
+    return found
+
+for path in sys.argv[1:]:
+    v = file_verdict(path)
+    if v:
+        print(v)
+        sys.exit(0)
+sys.exit(1)
+PYEOF
 }
 
 # Send an item back to research with feedback (the "replan" remedy).
@@ -7035,9 +7129,17 @@ You are executing the PRP for $(get_scope_name) $id ($dirname/PRP.md). When the 
     local agent_reported_issue=false
     local issue_message=""
 
-    if grep -q '"result"[[:space:]]*:[[:space:]]*"success"' "$agent_output_file" 2>/dev/null; then
+    # Verdict detection is tolerant and multi-source: the stdout capture first,
+    # then the agent's session file (a verdict that landed there but never made
+    # it to stdout - escaped JSONL, pretty-printed across lines - still counts;
+    # agents have answered the check-in perfectly and been failed anyway because
+    # only a strict single-line stdout grep was consulted).
+    local _impl_sess="" _verdict=""
+    _impl_sess=$(_sup_session_file "$impl_sid")
+    _verdict=$(verify_verdict_scan "$agent_output_file" "$_impl_sess" 2>/dev/null) || _verdict=""
+    if [[ "$_verdict" == "success" ]]; then
         agent_reported_success=true
-    elif grep -q '"result"[[:space:]]*:[[:space:]]*"issue"' "$agent_output_file" 2>/dev/null; then
+    elif [[ "$_verdict" == "issue" ]]; then
         agent_reported_issue=true
         # Extract the issue message for feedback
         issue_message=$(grep -oP '"message"[[:space:]]*:[[:space:]]*"\K[^"]+' "$agent_output_file" 2>/dev/null | head -1)
@@ -7131,40 +7233,144 @@ FEEDBACK_EOF
         restore_tasks_json "Complete"
         rm -f "$dirname/.issue_retry_count" "$dirname/issue_feedback.md"
     else
-        # No explicit success. If files changed, give the agent ONE chance to
-        # confirm (it may have done the work without emitting the result JSON);
-        # otherwise this is a no-op => Failed.
+        # No explicit success. If files changed, CHECK IN with the agent: it may
+        # have done the work without emitting the result JSON. The check-in is
+        # deliberately PATIENT (VERIFY_ATTEMPTS re-prompts x VERIFY_GRACE
+        # polling, progress markers the orchestrator actually reads): running
+        # an item's checks legitimately takes 3-5 min on a fast box and 15+ on
+        # a slow one, and while a check runs the agent physically cannot print
+        # its verdict. An attempt only counts as dead after VERIFY_GRACE
+        # seconds of TOTAL silence (no verdict in any record, no marker or
+        # session movement), and a verdict is accepted from wherever it
+        # landed: the stdout capture, the pi session file, or the marker log.
         local modified_files=$(git diff HEAD --name-only -- ':!**/tasks.json' 2>/dev/null)
         local untracked_files=$(git ls-files --others --exclude-standard -- ':!**/tasks.json' 2>/dev/null)
         if [[ -n "$modified_files" || -n "$untracked_files" ]]; then
-            print -P "%F{yellow}[VERIFY]%f $id changed files but emitted no success signal — prompting agent to confirm (run tests, emit result)..."
-            local verify_out=$(mktemp)
-            prd_protect_snapshot
-            setopt pipefail
-            prd_pane_open "impl $id (verify)" "$impl_sid"
-            _agent_guard_begin "impl $id (verify)" "$impl_agent" "$impl_sid" "$verify_out"
-            PI_AGENT_TIMEOUT="${SUP_IMPL_TIMEOUT:-$IMPL_TIMEOUT}" $impl_agent --session-id "$impl_sid" -p "For $(get_scope_name) $id you modified files but did not emit a final result. Run this item's tests now. If they pass, output exactly: {\"result\":\"success\"}. If something is genuinely wrong, output: {\"result\":\"issue\",\"message\":\"...\"} and explain." < /dev/null 2>&1 | tee "$verify_out" >/dev/null
-            _agent_guard_end $?
-            unsetopt pipefail
-            prd_pane_close
-            prd_protect_enforce "verify-${id//./}"
-            if [[ "$SHUTDOWN_REQUESTED" == "true" ]]; then
-                rm -f "$verify_out" "$agent_output_file"
-                print -P "%F{yellow}[INTERRUPTED]%f Re-prompt interrupted for $id - rolling back to Planned"
-                restore_tasks_json "Planned"
-                return 130
-            fi
-            if grep -q '"result"[[:space:]]*:[[:space:]]*"success"' "$verify_out" 2>/dev/null; then
-                print -P "%F{green}[OK]%f Agent confirmed success for $id on re-prompt"
+            local verify_dir="$dirname/supervisor"
+            local verify_markers="$verify_dir/verify-progress.log"
+            local verify_total=$(mktemp)
+            local verify_out="" verify_v="" verify_prompt="" verify_msg=""
+            local verify_sess="" verify_m_last=0 verify_s_last=0 verify_m_now=0 verify_s_now=0
+            local verify_waited=0 verify_cap=0
+            local verify_attempt=1 verify_restarts=0
+            mkdir -p "$verify_dir"
+            # Fresh marker log per item check-in: a stale RESULT line from an
+            # earlier run must never count as this run's verdict.
+            : > "$verify_markers"
+            print -P "%F{yellow}[VERIFY]%f $id changed files but emitted no success signal — checking in with the agent (up to $VERIFY_ATTEMPTS re-prompt(s), ${VERIFY_GRACE}s grace each)..."
+
+            while (( verify_attempt <= VERIFY_ATTEMPTS )); do
+                verify_out=$(mktemp)
+                verify_prompt="For $(get_scope_name) $id you modified files but did not emit a final result. Run this item's checks now — FOR REAL (do not skip, truncate, or approximate them); taking many minutes is expected and fine. While any long check runs, keep the pipeline informed by appending one line to $verify_markers when it starts and one when it ends (e.g. echo \"\$(date -Is) running the test suite\" >> $verify_markers). When the checks pass, output exactly: {\"result\":\"success\"}. If something is genuinely wrong, output: {\"result\":\"issue\",\"message\":\"...\"} and explain. Either way, also append a final line 'RESULT success' or 'RESULT issue' to $verify_markers."
+                [[ -n "$verify_msg" ]] && verify_prompt="$verify_msg
+
+$verify_prompt"
+
+                prd_protect_snapshot
+                setopt pipefail
+                prd_pane_open "impl $id (verify $verify_attempt/$VERIFY_ATTEMPTS)" "$impl_sid"
+                _agent_guard_begin "impl $id (verify $verify_attempt/$VERIFY_ATTEMPTS)" "$impl_agent" "$impl_sid" "$verify_out"
+                PI_AGENT_TIMEOUT="${SUP_IMPL_TIMEOUT:-$IMPL_TIMEOUT}" $impl_agent --session-id "$impl_sid" -p "$verify_prompt" < /dev/null 2>&1 | tee "$verify_out" >/dev/null
+                _agent_guard_end $?
+                unsetopt pipefail
+                prd_pane_close
+                prd_protect_enforce "verify-${id//./}"
+                cat "$verify_out" >> "$verify_total" 2>/dev/null
+
+                if [[ "$SHUTDOWN_REQUESTED" == "true" ]]; then
+                    rm -f "$verify_out" "$verify_total" "$agent_output_file"
+                    print -P "%F{yellow}[INTERRUPTED]%f Re-prompt interrupted for $id - rolling back to Planned"
+                    restore_tasks_json "Planned"
+                    return 130
+                fi
+
+                # The hang monitor stopped the re-prompt mid-check: a restart
+                # verdict re-runs the check-in with the supervisor's guidance
+                # (bounded, does not consume an attempt); abort (or exhausted
+                # restarts) is a hang failure for the supervisor to diagnose.
+                if [[ -n "$GUARD_OUTCOME" ]]; then
+                    if [[ "$GUARD_OUTCOME" == "restart" ]] && (( verify_restarts < HANG_RESTART_MAX )); then
+                        (( verify_restarts++ ))
+                        print -P "%F{cyan}[HANG]%f Verify re-prompt for $id stopped as hung — resuming with the supervisor's guidance (restart $verify_restarts/$HANG_RESTART_MAX)."
+                        verify_msg="$(_hang_resume_note "$GUARD_NOTE")"
+                        rm -f "$verify_out"
+                        continue
+                    fi
+                    print -P "%F{red}[HANG]%f Verify re-prompt for $id stopped by the hang monitor ($GUARD_OUTCOME after $verify_restarts restart(s))."
+                    _item_fail_note "$dirname" hang "The check-in re-prompt was stopped by the hang monitor ($GUARD_OUTCOME; $verify_restarts restart(s) tried). Supervisor's note: $GUARD_NOTE" "$verify_total"
+                    rm -f "$verify_out" "$verify_total" "$agent_output_file"
+                    CURRENT_PROCESSING_STATUS="Failed"
+                    restore_tasks_json "Failed"
+                    return 1
+                fi
+                verify_msg=""
+
+                # PATIENT VERDICT: poll for a late-arriving result instead of
+                # judging the instant the process exits. Marker/session movement
+                # resets the silence clock (only TOTAL silence ends the wait);
+                # hard cap 5x VERIFY_GRACE so an orphaned marker-writer cannot
+                # spin the wait forever.
+                verify_sess=$(_sup_session_file "$impl_sid")
+                verify_m_last=$(stat -c %Y "$verify_markers" 2>/dev/null || echo 0)
+                verify_s_last=$(stat -c %Y "$verify_sess" 2>/dev/null || echo 0)
+                verify_waited=0
+                verify_cap=$(( VERIFY_GRACE * 5 ))
+                while (( verify_waited < VERIFY_GRACE && verify_cap > 0 )); do
+                    verify_v=$(verify_verdict_scan "$verify_out" "$verify_sess" 2>/dev/null) || verify_v=""
+                    if [[ -z "$verify_v" ]] && grep -qiE '^[[:space:]]*RESULT[[:space:]]*[:=]?[[:space:]]*success' "$verify_markers" 2>/dev/null; then
+                        verify_v=success
+                    fi
+                    if [[ -z "$verify_v" ]] && grep -qiE '^[[:space:]]*RESULT[[:space:]]*[:=]?[[:space:]]*issue' "$verify_markers" 2>/dev/null; then
+                        verify_v=issue
+                    fi
+                    [[ -n "$verify_v" ]] && break
+                    [[ "$SHUTDOWN_REQUESTED" == "true" ]] && break
+                    verify_m_now=$(stat -c %Y "$verify_markers" 2>/dev/null || echo 0)
+                    verify_s_now=$(stat -c %Y "$verify_sess" 2>/dev/null || echo 0)
+                    if (( verify_m_now > verify_m_last || verify_s_now > verify_s_last )); then
+                        verify_m_last=$verify_m_now
+                        verify_s_last=$verify_s_now
+                        verify_waited=0
+                        print -P "%F{cyan}[VERIFY]%f $id: agent still showing life (markers/session moving) — keeping the check-in open..."
+                    fi
+                    sleep 10
+                    verify_waited=$(( verify_waited + 10 ))
+                    verify_cap=$(( verify_cap - 10 ))
+                done
+
+                [[ -n "$verify_v" ]] && break
+                (( verify_attempt < VERIFY_ATTEMPTS )) && print -P "%F{yellow}[VERIFY]%f $id: no verdict after check-in $verify_attempt (total silence for ${VERIFY_GRACE}s) — re-prompting..."
+                (( verify_attempt++ ))
                 rm -f "$verify_out"
+                verify_out=""
+            done
+
+            if [[ "$verify_v" == "success" ]]; then
+                print -P "%F{green}[OK]%f Agent confirmed success for $id on re-prompt"
+                rm -f "$verify_out" "$verify_total" "$verify_markers"
                 CURRENT_PROCESSING_STATUS="Complete"
                 restore_tasks_json "Complete"
                 rm -f "$dirname/.issue_retry_count" "$dirname/issue_feedback.md"
+            elif [[ "$verify_v" == "issue" ]]; then
+                # The agent used its check-in to report a genuine blocker: same
+                # routing as an "issue" from the main run - the supervisor
+                # decides; without one, the item fails with a precise note.
+                if supervisor_enabled; then
+                    _item_fail_note "$dirname" issue "The implementation agent reported an issue when asked to confirm its work: $(grep -oiE '^[[:space:]]*RESULT[[:space:]]*[:=]?[[:space:]]*issue.*' "$verify_markers" 2>/dev/null | tail -1)" "$verify_total"
+                    rm -f "$verify_out" "$verify_total" "$agent_output_file" "$verify_markers"
+                    return 4
+                fi
+                cat "$verify_total" >> "$agent_output_file" 2>/dev/null
+                _item_fail_note "$dirname" unconfirmed "The agent answered the check-in with an issue instead of success." "$agent_output_file"
+                rm -f "$verify_out" "$verify_total" "$agent_output_file" "$verify_markers"
+                CURRENT_PROCESSING_STATUS="Failed"
+                restore_tasks_json "Failed"
+                return 1
             else
-                print -P "%F{red}[FAILED]%f $id: agent changed files but could not confirm success on re-prompt - marking Failed"
-                cat "$verify_out" >> "$agent_output_file" 2>/dev/null
-                _item_fail_note "$dirname" unconfirmed "The agent changed files but never reported success, not even when re-prompted to run the tests and report." "$agent_output_file"
-                rm -f "$verify_out" "$agent_output_file"
+                print -P "%F{red}[FAILED]%f $id: agent changed files but could not confirm success after $VERIFY_ATTEMPTS check-in(s) (${VERIFY_GRACE}s grace each) - marking Failed"
+                cat "$verify_total" >> "$agent_output_file" 2>/dev/null
+                _item_fail_note "$dirname" unconfirmed "The agent changed files but never reported success: $VERIFY_ATTEMPTS check-in re-prompt(s) produced no verdict in its stdout, its session file, or $verify_markers after ${VERIFY_GRACE}s of total silence." "$agent_output_file"
+                rm -f "$verify_out" "$verify_total" "$agent_output_file" "$verify_markers"
                 CURRENT_PROCESSING_STATUS="Failed"
                 restore_tasks_json "Failed"
                 return 1
