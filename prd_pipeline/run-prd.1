@@ -515,6 +515,16 @@ The implementation watchdog then falls back to 3600 seconds.
 Stop the whole run as soon as any item is escalated to a human (env
 .BR SUPERVISOR_HALT_ON_ESCALATE=true ).
 By default the run continues with items that do not depend on it.
+.TP
+.B \-\-no\-escalate\-chat
+Do not open the interactive escalation chat (env
+.BR SUPERVISOR_ESCALATE_CHAT=false ).
+By default an escalation opens a new tmux window running an interactive
+.B pi
+on the supervisor's own session id, so the human can drop in and continue
+the diagnosis conversation after reading the Mattermost ping or
+.BR ESCALATION.md .
+The window outlives the pipeline run.
 .
 .SS Display
 .TP
@@ -538,6 +548,18 @@ turns them on whenever
 and
 .B $TMUX_PANE
 are set.
+.TP
+.B \-\-tmux\-split " " h|v
+Orientation of the viewer panes (env
+.BR PRD_TMUX_SPLIT=h ).
+.B h
+(the default) separates panes with a horizontal line: panes stack below the
+pipeline pane (tmux split-window -v, main-horizontal layout), so every pane
+uses the full window width and viewer lines are truncated at the widest
+possible length.
+.B v
+separates panes with a vertical line: panes sit side by side (tmux
+split-window -h, main-vertical layout).
 .
 .SS Help
 .TP
@@ -564,17 +586,115 @@ which messages the failed implementation agent, its research agent or the
 breakdown agent in their own sessions with their original wrappers. It re-invokes
 an agent from its saved kickoff prompt if the session is gone.
 .PP
+An exhausted stagecoach commit-retry budget
+.RB ( COMMIT_RETRY_MAX )
+also wakes the supervisor, with the same rules: it re-uses the same per-item
+supervisor session as the current work item's other failures (the session
+itself for commits outside the execution loop), gets the commit log as
+evidence, and may repair git state or make the commit with its own hands.
+Escalation marks the item Failed \- its work is not persisted. replan and
+rebreakdown do not apply to commit failures; the orchestrator follows any
+other decision with one salvage commit attempt.
+.PP
+The supervisor runs one FRESH pi session per work item (re-invoked for that
+item's retry rounds; the next item gets a new session, and each pipeline run
+uses its own session ids), so a long run no longer accumulates every
+diagnosis in one context. Cross-item memory comes from handoff summaries:
+the moment a new supervisor session is invoked, the previous one is summarized
+in parallel by
+.B SUPERVISOR_SUMMARY_AGENT
+(default
+.BR piznt :
+one-shot, sessionless, condensed transcript on stdin, summary on stdout \-
+the shell appends it to
+.BI plan/ NNN_hash /supervisor/handoff/summaries.md ,
+so the summarizer needs no tools). Every new supervisor is pointed at that
+file; each section's TAKEAWAYS quote the predecessor's standing guidance for
+the next run verbatim, and the supervisor may leave its own via the decision's
+.I takeaway
+field. When a summary lands while the new supervisor is still
+working, a soft tap is appended to its session file \- a one-line user message
+it sees on its next re-invocation of that session. All of it is best-effort:
+a failed summarizer logs to
+.BI plan/ NNN_hash /supervisor/handoff/
+and never blocks the run. An empty
+.B SUPERVISOR_SUMMARY_AGENT
+disables the handoff;
+.B SUPERVISOR_SUMMARY_TIMEOUT
+(default 300s) is its watchdog. Summarization is lazy by default \- launched
+only when the next supervisor session is invoked, so a summary nobody needs
+is never written \- but with
+.B SUPERVISOR_SUMMARY_EAGER
+(default false) a session is summarized the moment its item's supervision
+ends, so the summary is already on disk before the next supervisor (in this
+run or the next) needs it. Background summarizers serialize; either way the
+summarizer never holds up the pipeline.
+.PP
+The supervisor holds deliberately broader authority than the grunt-work
+agents it supervises. The strict read-only rules (never touch anything under
+.BR plan/ ,
+never edit tasks.json, never commit) exist to stop the research and
+implementation agents from wrecking pipeline state by accident \- not because
+those files are sacred \- and they do not bind the supervisor the same way.
+Its mandate is to keep the pipeline moving: fix the failed item itself when
+the fix is mechanical and safe. It may edit any file under
+.B plan
+meaning-preservingly (including running the project's own formatters over
+plan files so they pass validation gates, fixing paths and numbering, and
+restoring wiped files), repair
+.B tasks.json
+(its edit is kept when the result is still a valid task tree; reverted when
+not), and do local, reversible git bookkeeping such as committing finished
+work or restoring a clobbered file. It holds dominion over the local
+repository as it stands in the current run: it may amend the run's own
+commits with files that were missed, fix files committed to the wrong
+location, restore wrongly deleted files, and generally reorganize what the
+other agents got wrong \-\ these are examples, not the limit. The hard
+walls: never push or authenticate to a remote, never bypass git hooks (no
+.BR \-\-no\-verify ,
+no skip-hook variables), never rewrite commits from before the run started,
+and never change the spec's substance. It still may not implement the item's
+source code, run
+.B prd
+/ tsk, or put a secret anywhere.
+.PP
+The spec may be questioned freely (classify it
+.IR spec ,
+escalate with the proposed change), but editing it requires a human's
+explicit authorization in the interactive escalation chat \- that chat
+session is deliberately unfenced (the human present is the fence), while
+headless supervisor calls remain fenced: spec edits there are auto-reverted
+and stashed, and even a baseline re-hash would only re-bake the original
+content. After any real spec change the session's
+.B prd_snapshot.md
+must be re-hashed or the next run wedges on \[lq]PRD has changed\[rq]; only
+the orchestrator computes the resolved snapshot, so the supervisor requests
+the re-hash from it \- either the decision field
+.I refresh_prd_baseline
+(honored after the enforcement pass, so it can only bake in human-authored
+content) or, after a chat,
+.B "prd \-\-accept\-prd\-changes"
+run by the human. Every file the supervisor edits is reported in the decision's
+.I files_modified
+array and pinged to the human (Mattermost) as an informational notice:
+meaning-preserving repairs need reporting, not pre-approval.
+.PP
 The supervisor classifies the failure (spec, research, implementation, tooling,
 constraints, hang, environment, network, credentials, breakdown, other), rates
 its severity, and writes one decision:
 .TP 13
 .B retry_same
-Resume the same agent session with guidance. It may first add minor,
-procedural amendments to the PRP under a \[lq]Supervisor Amendments\[rq]
-heading. An amendment larger than
+Resume the same agent session with guidance. It may first fix things
+directly (see above) and/or amend the PRP: manual amendments go under a
+\[lq]Supervisor Amendments\[rq]
+heading and are capped at
 .B SUPERVISOR_PRP_MAX_DIFF
-changed lines is reverted and treated as a
-.BR replan .
+changed lines (larger edits are reverted and treated as a
+.BR replan );
+amendments declared
+.I formatting
+(purely presentational \- formatter output, table reflow, whitespace) are
+exempt from the cap, and the human is pinged with the diff either way.
 .TP
 .B retry_fresh
 Start a fresh agent session with a briefing. It can optionally use another
@@ -603,7 +723,12 @@ The item is marked Failed and its work is set aside.
 .B supervisor/ESCALATION.md
 is written, and the human is pinged when
 .B MATTERMOST_WEBHOOK_URL
-is a real http(s) URL (placeholders are ignored). Dependents named by the
+is a real http(s) URL (placeholders are ignored). Unless disabled with
+.BR \-\-no\-escalate\-chat ,
+an interactive
+.B pi
+chat on the supervisor's own session opens in a new tmux window so the human
+can continue the diagnosis conversation. Dependents named by the
 supervisor are recorded as real dependencies. The run then continues with
 independent items, or halts if the supervisor or
 .B \-\-halt\-on\-escalate
@@ -893,6 +1018,14 @@ or
 .BR off / false / no / 0 ;
 any other value means off. See
 .BR \-\-tmux\-panes .
+.TP
+.B PRD_TMUX_SPLIT
+.B h
+(default; panes stacked below the pipeline pane, every pane at full window
+width) or
+.B v
+(panes side by side). See
+.BR \-\-tmux\-split .
 .
 .SS Files and paths
 .TP
@@ -987,6 +1120,14 @@ Default
 One-word COSMETIC/SUBSTANTIVE classification of staged PRD diffs. Should be
 a cheap, tool-less model.
 .TP
+.B SUPERVISOR_SUMMARY_AGENT
+Default
+.BR piznt .
+Writes the cross-item handoff summaries of previous supervisor sessions:
+one-shot, sessionless, runs in parallel with the next supervisor's invocation
+(condensed transcript in on stdin, summary out on stdout; the shell appends
+it). Should be the dumbest, fastest wrapper. Empty disables the handoff.
+.TP
 .B FORCE_AGENT
 Deprecated; read but unused.
 .
@@ -1019,6 +1160,19 @@ Watchdog for the post-validation fixer only. Default
 .B 14400
 (4 h).
 .TP
+.B SUPERVISOR_SUMMARY_TIMEOUT
+Watchdog for the supervisor handoff summarizer. Default
+.B 300 .
+.TP
+.B SUPERVISOR_SUMMARY_EAGER
+Default
+.BR false .
+When true, a supervisor session is summarized in the background the moment
+its item's supervision ends (rather than only when the next supervisor
+session is invoked), so the next supervisor starts with the summary already
+in the handoff file. Costs one summarizer call per supervised item even when
+no successor ever reads it.
+.TP
 .B RESEARCH_DEPTH
 How many items ahead
 .B \-r
@@ -1048,7 +1202,12 @@ dependency does not count. Default
 .B COMMIT_RETRY_MAX
 Attempts for a
 .B stagecoach
-commit that times out. Default
+commit that times out. When the budget is exhausted the
+failure supervisor is woken for the current work item \- same per-item session
+and same rules as its other failures \- with the commit log as evidence. It
+diagnoses the systematic commit failure, may repair git state or make the
+commit itself, and escalates when it cannot; the orchestrator then makes one
+final salvage commit attempt for whatever is still staged. Default
 .BR 5 .
 .TP
 .B COMMIT_RETRY_DELAY
@@ -1126,6 +1285,16 @@ ESCALATION.md, HUMAN_NOTES.md.
 .TP
 .BI plan/ NNN_hash /supervisor/hang/
 Hang probes, triage prompts and verdicts.
+.TP
+.BI plan/ NNN_hash /supervisor/handoff/summaries.md
+Append-only cross-item memory for the failure supervisor: one condensed
+section (incidents, state changes, unresolved threads, verbatim TAKEAWAYS)
+per previous supervisor session, written by the parallel summarizer and read
+by every fresh supervisor session. Beside it:
+.I last_session
+(which session to summarize next) and
+.I summarizer\-*.log
+(best-effort logs).
 .TP
 .B PRD.md
 The requirements (or

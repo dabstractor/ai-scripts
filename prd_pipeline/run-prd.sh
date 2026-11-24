@@ -78,6 +78,9 @@ FAILURE HANDLING  (see the manual: FAILURE SUPERVISOR)
                                           [SUPERVISOR_HALT_ON_ESCALATE=false]
                          Escalations always write <item>/supervisor/ESCALATION.md
                          and ping Mattermost when MATTERMOST_WEBHOOK_URL is set.
+      --no-escalate-chat  escalation: don't open an interactive pi chat on the
+                         supervisor's own session in a tmux window (drop-in
+                         diagnosis chat)              [SUPERVISOR_ESCALATE_CHAT=true]
 
 PERFORMANCE / DISPLAY
   -r, --parallel-research
@@ -85,6 +88,10 @@ PERFORMANCE / DISPLAY
                          background while implementing.   [PARALLEL_RESEARCH]
       --tmux-panes       force live agent viewer panes on
       --no-tmux-panes    disable them   [PRD_TMUX_PANES=auto|on|off; auto = on in tmux]
+      --tmux-split h|v   viewer-pane orientation: h (default) = panes stacked
+                         top/bottom so every pane uses the full window width
+                         (lines truncate at maximum length); v = side by side
+                                                           [PRD_TMUX_SPLIT=h]
 
 AGENTS  (single-word wrapper functions from ~/.config/zsh/functions.zsh)
   AGENT=piz              research/PRP writing, task integration, cleanup
@@ -94,6 +101,9 @@ AGENTS  (single-word wrapper functions from ~/.config/zsh/functions.zsh)
   BUG_FINDER_AGENT=pizr  bug hunt + verdict nudges
   CLASSIFIER_AGENT=pizc  COSMETIC/SUBSTANTIVE check of staged PRD edits
   SUPERVISOR_AGENT=pizr  failure supervisor + hang triage (idle until needed)
+  SUPERVISOR_SUMMARY_AGENT=piznt  handoff summaries of previous supervisor
+                         sessions (one-shot + sessionless, runs in parallel
+                         with the next supervisor; empty = off)
   SUPERVISOR_AGENT_POOL  wrappers a retry may be moved to [IMPL AGENT VALIDATION BUG_FINDER]
   FORCE_AGENT            deprecated, unused
 
@@ -120,10 +130,18 @@ LIMITS  (seconds / counts)
   HANG_RESTART_MAX=2     hang restarts per agent run;  HANG_TRIAGE_TIMEOUT=900
   SUPERVISOR_MAX_ROUNDS=3    interventions per item before escalating
   SUPERVISOR_TIMEOUT=2700    one diagnosis;  SUPERVISOR_REBREAKDOWN_MAX=2 per session
+  SUPERVISOR_SUMMARY_TIMEOUT=300    watchdog for the handoff summarizer
+  SUPERVISOR_SUMMARY_EAGER=true  summarize a supervisor session the moment
+                         its item's supervision ends (ready in advance for the
+                         next supervisor, incl. the next run) instead of only
+                         when the next session is invoked   [SUPERVISOR_SUMMARY_EAGER]
   SUPERVISOR_PRP_MAX_DIFF=80 changed PRP lines a "minor" amendment may have
+                         (amendments declared "formatting" are exempt, always pinged)
   TRANSIENT_RETRY_MAX=6  launch failures before the supervisor takes over
   QUARANTINE_FAILED=true set a failed item's partial work aside (git ref)
-  COMMIT_RETRY_MAX=5     stagecoach retries;  COMMIT_RETRY_DELAY=10 (doubles, max 120)
+  COMMIT_RETRY_MAX=5     stagecoach retries; exhaustion wakes the failure
+                         supervisor (same per-item session);
+                         COMMIT_RETRY_DELAY=10 (doubles, max 120)
   BUGFIX_SCOPE=subtask   scope for bug-fix sub-runs
 
 INTERACTIVE PROMPTS
@@ -305,6 +323,12 @@ PARALLEL_RESEARCH="${PARALLEL_RESEARCH:-false}"  # Optional parallel research fo
 # "off"/"no-tmux-panes" disables; "on"/"--tmux-panes" forces (creates panes via
 # the tmux server even if this script itself wasn't launched from a pane).
 PRD_TMUX_PANES="${PRD_TMUX_PANES:-auto}"
+# Viewer-pane split orientation: "h" (default) = panes separated by a HORIZONTAL
+# line — stacked below the pipeline pane (tmux split-window -v, main-horizontal
+# layout), so every pane uses the full window width and viewer lines truncate
+# at maximum length. "v" = panes separated by a vertical line — side by side
+# to the right (tmux split-window -h, main-vertical layout). --tmux-split h|v.
+PRD_TMUX_SPLIT="${PRD_TMUX_SPLIT:-h}"
 ONLY_VALIDATE="${ONLY_VALIDATE:-false}" # Run only the validation step
 ONLY_BUG_HUNT="${ONLY_BUG_HUNT:-false}" # Run only the bug finding step
 SINGLE_SESSION="${SINGLE_SESSION:-false}" # Disable auto-flow between sessions
@@ -365,8 +389,11 @@ while getopts "s:p:m:t:u:rv-:" opt; do
         no-supervisor)    SUPERVISOR=false ;;
         no-hang-monitor)  HANG_MONITOR=false ;;
         halt-on-escalate) SUPERVISOR_HALT_ON_ESCALATE=true ;;
+        no-escalate-chat) SUPERVISOR_ESCALATE_CHAT=false ;;
         tmux-panes)       PRD_TMUX_PANES=on ;;
         no-tmux-panes)    PRD_TMUX_PANES=off ;;
+        tmux-split)       PRD_TMUX_SPLIT="${@[$OPTIND]}"; OPTIND=$(( OPTIND + 1 )) ;;
+        tmux-split=*)     PRD_TMUX_SPLIT="${OPTARG#*=}" ;;
         session)        TARGET_SESSION="${@[$OPTIND]}"; OPTIND=$(( OPTIND + 1 )) ;;
         session=*)      TARGET_SESSION="${OPTARG#*=}" ;;
         plan)           PLAN_FILE="${@[$OPTIND]}"; OPTIND=$(( OPTIND + 1 )) ;;
@@ -376,6 +403,15 @@ while getopts "s:p:m:t:u:rv-:" opt; do
     *) usage_hint; exit 1 ;;  # zsh getopts already printed "bad option" / missing value
   esac
 done
+
+# Validate viewer-pane split orientation (fail fast — a typo must not silently
+# fall back to one of the two layouts)
+PRD_TMUX_SPLIT="${(L)PRD_TMUX_SPLIT:-h}"
+case $PRD_TMUX_SPLIT in
+  h|horizontal) PRD_TMUX_SPLIT=h ;;
+  v|vertical)   PRD_TMUX_SPLIT=v ;;
+  *) print -P "%F{red}[ERROR]%f Invalid split orientation: '$PRD_TMUX_SPLIT' (PRD_TMUX_SPLIT). Must be: h (panes stacked, full-width lines) or v (panes side by side)"; exit 1 ;;
+esac
 
 # Validate scope
 case $SCOPE in
@@ -460,6 +496,39 @@ SUPERVISOR_TIMEOUT="${SUPERVISOR_TIMEOUT:-2700}"         # watchdog for one diag
 SUPERVISOR_REBREAKDOWN_MAX="${SUPERVISOR_REBREAKDOWN_MAX:-2}"  # re-breakdowns per session
 SUPERVISOR_PRP_MAX_DIFF="${SUPERVISOR_PRP_MAX_DIFF:-80}" # changed PRP lines still "minor/procedural"
 SUPERVISOR_HALT_ON_ESCALATE="${SUPERVISOR_HALT_ON_ESCALATE:-false}"
+# Escalation UX: open an INTERACTIVE pi session continuing the supervisor's own
+# conversation in a new tmux window, so the human can drop in and chat with full
+# context after reading the Mattermost ping / ESCALATION.md. Best-effort (tmux
+# only); the window deliberately outlives the pipeline run.
+SUPERVISOR_ESCALATE_CHAT="${SUPERVISOR_ESCALATE_CHAT:-true}"
+# SUPERVISOR MEMORY / HANDOFF (token discipline): the supervisor used to run
+# its whole pipeline session in ONE sticky pi session, so every item's
+# diagnosis piled onto the last and the model burned tokens re-reading its own
+# history. Now one FRESH supervisor session per work item (re-invoked/resumed
+# for that item's retry rounds; each pipeline run uses its own session ids via
+# PRD_SUP_RUN_TAG). What a new session knows about earlier items comes from
+# condensed handoff summaries: the moment a NEW supervisor session is invoked,
+# the PREVIOUS one is summarized in parallel by the dumbest, fastest agent
+# (SUPERVISOR_SUMMARY_AGENT - one-shot, sessionless, condensed transcript in on
+# stdin, summary out on stdout; the SHELL appends it to
+# <session>/supervisor/handoff/summaries.md, so the summarizer needs no tools)
+# and every new supervisor is pointed at that file. When the summary lands
+# while the new supervisor is still working, it is softly tapped on the
+# shoulder: _sup_tap appends a one-line user message to its session file,
+# which the agent sees on its next re-invocation of that session. Empty
+# SUPERVISOR_SUMMARY_AGENT disables the handoff entirely.
+SUPERVISOR_SUMMARY_AGENT="${SUPERVISOR_SUMMARY_AGENT:-piznt}"
+SUPERVISOR_SUMMARY_TIMEOUT="${SUPERVISOR_SUMMARY_TIMEOUT:-300}"
+# Eager handoff: summarize a supervisor session the moment its item's
+# supervision ENDS (run_item_and_check) instead of only when the next
+# supervisor session is invoked. Costs one summarizer call per supervised
+# item even when no successor ever needs it; buys availability - the next
+# supervisor (this run or the next) starts with the summary already on disk
+# instead of racing it. Background summarizers serialize; either way nothing
+# ever blocks the pipeline.
+SUPERVISOR_SUMMARY_EAGER="${SUPERVISOR_SUMMARY_EAGER:-false}"
+# Per-run uniqueness for supervisor session ids (see supervise_failure).
+PRD_SUP_RUN_TAG="$(date +%Y%m%d%H%M%S)-$$"
 # Wrappers a supervisor may hand a retry to (space-separated function names).
 SUPERVISOR_AGENT_POOL="${SUPERVISOR_AGENT_POOL:-}"
 # Set a failed item's partial work aside (a git ref) instead of leaving it in
@@ -836,9 +905,13 @@ PRP_AGENT_MCP_ARGS=""
 # stale panes.
 #
 # Config: PRD_TMUX_PANES=auto (default; on when $TMUX/$TMUX_PANE are set) | on
-# | off — or --tmux-panes / --no-tmux-panes on the command line. Layout: agent
-# panes split to the right of the pipeline pane (tmux main-vertical, pipeline
-# pane stays primary); pane title bars are enabled while agent panes exist and
+# | off — or --tmux-panes / --no-tmux-panes on the command line. Split
+# orientation (--tmux-split / PRD_TMUX_SPLIT): h (default) = panes separated
+# by a horizontal line, stacked below the pipeline pane (tmux split-window -v
+# + main-horizontal) so every pane uses the full window width and viewer lines
+# truncate at maximum length; v = panes side by side to the right (tmux
+# split-window -h + main-vertical — the old layout). The pipeline pane stays
+# primary either way; pane title bars are enabled while agent panes exist and
 # restored when the last one closes. If the window already had multiple panes
 # before the run started (or before the pipeline pane was moved into it),
 # layout/border management is skipped (we never stomp a hand-arranged window) —
@@ -1282,8 +1355,9 @@ prd_pane_init() {
     return 0
 }
 
-# While agent panes exist: pipeline pane stays primary (main-vertical), agent
-# panes stack beside it. Skipped when the window was multi-pane before we
+# While agent panes exist: pipeline pane stays primary (main-horizontal for
+# the default h split, main-vertical for v — agent panes stack below or beside
+# it accordingly). Skipped when the window was multi-pane before we
 # started (never stomp a hand-arranged layout).
 prd_pane_relayout() {
     prd_pane_enabled || return 0
@@ -1294,13 +1368,22 @@ prd_pane_relayout() {
     [[ -n "$win" ]] || return 0
     n=$(tmux list-panes -t "$win" -F x 2>/dev/null | wc -l)
     (( n > 1 )) || return 0
-    w=$(tmux display-message -p -t "$win" '#{window_width}' 2>/dev/null)
     active=$(tmux display-message -p -t "$win" '#{pane_id}' 2>/dev/null)
-    # main-vertical makes the ACTIVE pane the main pane — make it ours first
+    # main-vertical / main-horizontal make the ACTIVE pane the main pane —
+    # make it ours first
     [[ -n "$PRD_TMUX_PANE" ]] && tmux select-pane -t "$PRD_TMUX_PANE" 2>/dev/null
-    tmux select-layout -t "$win" main-vertical 2>/dev/null
-    if [[ "$w" == <-> ]]; then
-        tmux set-window-option -t "$win" main-pane-width $(( w * 45 / 100 )) 2>/dev/null
+    if [[ "$PRD_TMUX_SPLIT" == "v" ]]; then
+        w=$(tmux display-message -p -t "$win" '#{window_width}' 2>/dev/null)
+        tmux select-layout -t "$win" main-vertical 2>/dev/null
+        if [[ "$w" == <-> ]]; then
+            tmux set-window-option -t "$win" main-pane-width $(( w * 45 / 100 )) 2>/dev/null
+        fi
+    else
+        w=$(tmux display-message -p -t "$win" '#{window_height}' 2>/dev/null)
+        tmux select-layout -t "$win" main-horizontal 2>/dev/null
+        if [[ "$w" == <-> ]]; then
+            tmux set-window-option -t "$win" main-pane-height $(( w * 45 / 100 )) 2>/dev/null
+        fi
     fi
     # Put focus back where the user had it
     [[ -n "$active" && "$active" != "$PRD_TMUX_PANE" ]] && tmux select-pane -t "$active" 2>/dev/null
@@ -1401,7 +1484,12 @@ prd_pane_open() {
     # layout/border gate reflects the destination window, pre-split.
     _prd_sync_window
     local pane_id target="${PRD_TMUX_PANE:-$PRD_TMUX_WIN}"
-    pane_id=$(tmux split-window -t "$target" -h -p 38 -P -F '#{pane_id}' "$script" 2>/dev/null) || {
+    # h (default): split along a HORIZONTAL line — panes stack top/bottom, so
+    # every pane gets the full window width and viewer lines truncate at max
+    # length (tmux flag: -v). v: panes side by side (tmux flag: -h).
+    local split_flag=-v
+    [[ "$PRD_TMUX_SPLIT" == "v" ]] && split_flag=-h
+    pane_id=$(tmux split-window -t "$target" "$split_flag" -p 38 -P -F '#{pane_id}' "$script" 2>/dev/null) || {
         [[ -n "$logf" ]] && rm -f "$logf" 2>/dev/null
         return 1
     }
@@ -1466,7 +1554,13 @@ prd_pane_cleanup_all() {
     return 0
 }
 
-prd_pane_init && print -P "%F{cyan}[PANE]%f tmux live agent panes: %F{yellow}on%f (beside the pipeline pane, currently window $PRD_TMUX_WIN — agent panes follow window moves; disable: --no-tmux-panes)"
+if prd_pane_init; then
+    if [[ "$PRD_TMUX_SPLIT" == "v" ]]; then
+        print -P "%F{cyan}[PANE]%f tmux live agent panes: %F{yellow}on%f (v split — panes open beside the pipeline pane, currently window $PRD_TMUX_WIN — agent panes follow window moves; disable: --no-tmux-panes)"
+    else
+        print -P "%F{cyan}[PANE]%f tmux live agent panes: %F{yellow}on%f (h split — panes open stacked below the pipeline pane at full window width, currently window $PRD_TMUX_WIN — agent panes follow window moves; disable: --no-tmux-panes)"
+    fi
+fi
 
 # --- Session Management Functions ---
 
@@ -2196,11 +2290,16 @@ Output ONLY one word: COSMETIC or SUBSTANTIVE"
 # resolved PRD, so an agent editing spec/ARCHITECTURE.md mid-run is exactly as
 # disruptive as one editing PRD.md (the next `prd` start wedges behind the
 # "PRD has changed" prompt). Three enforcement layers now back the prompts:
-#   1. prd-protect.ts (pi extension, ~/.pi/agent/extensions/) — blocks
-#      write/edit/bash-mutation of these paths at the tool boundary with a
-#      reason telling the agent where findings belong. Activated by the
-#      PRD_PROTECTED env var exported below, so only pipeline-spawned agents
-#      are fenced; interactive `pi` sessions never set it and are unaffected.
+#   1. prd-protect.ts (pi extension, ~/.pi/agent/extensions/) — never vetoes:
+#      write/edit on these paths is redirected to the session's
+#      spec_proposals/ mirror (the agent keeps its work as a reviewable
+#      proposal), and bash mutations of them are reverted per tool call with
+#      the attempted content preserved the same way — plus a corrective note
+#      appended to the tool result so the agent's mental model fixes itself
+#      instantly (no phantom "edit landed" premise). No intent guessing, no
+#      command screening, nothing blocked. Activated by the PRD_PROTECTED /
+#      PRD_PROPOSED env vars exported below, so only pipeline-spawned agents
+#      are fenced; interactive `pi` sessions never set them and are unaffected.
 #   2. prd_protect_snapshot/enforce (defined near restore_critical_files) —
 #      deterministic backstop around every agent invocation: any edit that
 #      slipped through is reverted and stashed to $SESSION_DIR/spec_violations/.
@@ -2346,6 +2445,9 @@ elif [[ -f "$PRD_FILE" ]]; then
             PLAN_DIR="$_BFX_BREAKDOWN_SESSION" \
             PARALLEL_RESEARCH="$PARALLEL_RESEARCH" \
             RESEARCH_DEPTH="$RESEARCH_DEPTH" \
+            SUPERVISOR_SUMMARY_EAGER="$SUPERVISOR_SUMMARY_EAGER" \
+            SUPERVISOR_SUMMARY_AGENT="$SUPERVISOR_SUMMARY_AGENT" \
+            SUPERVISOR_SUMMARY_TIMEOUT="$SUPERVISOR_SUMMARY_TIMEOUT" \
             "$0"
             exit $?
         fi
@@ -2589,7 +2691,10 @@ elif [[ -f "$PRD_FILE" ]]; then
 fi
 
 # Point the PRD-PROTECT block reasons at this session's findings directory.
-[[ -n "${PRD_PROTECTED:-}" && -n "${SESSION_DIR:-}" ]] && export PRD_PROTECTED_REDIRECT="$SESSION_DIR/architecture"
+[[ -n "${PRD_PROTECTED:-}" && -n "${SESSION_DIR:-}" ]] && {
+    export PRD_PROTECTED_REDIRECT="$SESSION_DIR/architecture"
+    export PRD_PROPOSED="$SESSION_DIR/spec_proposals"
+}
 
 # Auto-detect bug hunt cycle: check for actionable bug hunt tasks
 # Sets RESUME_BUGFIX_TASKS_FILE if found, so bug hunt section can resume properly
@@ -4968,6 +5073,44 @@ dependency_block_is_recoverable() {
 #                     affected tasks, then the run restarts on the new tree
 #        escalate     a human is needed: ping Mattermost, write ESCALATION.md
 #      Bounded by SUPERVISOR_MAX_ROUNDS per item; past that it escalates.
+#
+#      The supervisor runs one FRESH session per work item (resumed for that
+#      item's retry rounds), so a long run no longer accumulates every
+#      diagnosis in one context: the moment the next item's session is invoked,
+#      the previous session is condensed into a handoff summary by a cheap
+#      parallel summarizer (SUPERVISOR_SUMMARY_AGENT), appended to
+#      <session>/supervisor/handoff/summaries.md, and the new supervisor is
+#      pointed at those summaries; when one lands mid-diagnosis the running
+#      agent gets a soft tap on its session (see _sup_handoff_prepare).
+#
+#      The supervisor holds DELIBERATELY BROADER AUTHORITY than the grunt-work
+#      agents it babysits: it may edit any file under plan/ meaning-preservingly
+#      (run the project formatter over plan files so they pass gates, fix paths
+#      or numbering, restore wiped files), repair tasks.json (a valid-tree check
+#      replaces the old wholesale revert), and do local, reversible git
+#      bookkeeping (commit finished work, restore clobbered files). Those strict
+#      read-only rules exist to stop research/impl agents from wrecking state BY
+#      ACCIDENT - not because the files are sacred, and they do not bind the
+#      supervisor the same way. It holds DOMINION over the local repo as it stands
+#      in the current run: it may amend the run's own commits with missed files,
+#      fix files committed to the wrong location, restore wrongly-deleted files,
+#      reorganize what the grunt agents got wrong (examples, not the limit). Hard
+#      walls: never push or authenticate to a remote, never bypass git hooks, never
+#      rewrite commits from before the run started, never change the spec's
+#      substance. Spec files may be QUESTIONED freely but edited only with a
+#      human's explicit authorization in the interactive escalation chat - that
+#      chat session is deliberately unfenced (the human present is the fence);
+#      headless spec edits are auto-reverted by the enforcement layer. After any
+#      real spec change the supervisor requests a baseline re-hash from the
+#      orchestrator (decision field refresh_prd_baseline, or prd
+#      --accept-prd-changes after a chat); it runs after enforcement, so only
+#      human-authored content can ever be baked into the baseline. Everything the
+#      supervisor edits is reported to the human (files_modified -> Mattermost
+#      notice); a "formatting" PRP amendment is exempt from the
+#      SUPERVISOR_PRP_MAX_DIFF line cap (but always pinged). An escalation also
+#      opens an interactive chat on the supervisor's own session in a tmux window
+#      (SUPERVISOR_ESCALATE_CHAT) so the human can drop in and continue the
+#      diagnosis conversation.
 #   3. QUARANTINE. A failed item's partial work is moved out of the working tree
 #      into refs/prd-quarantine/<session>/<item>-<time> (a stash-format commit:
 #      nothing is lost, `git stash apply <ref>` brings it back). Later agents get
@@ -5368,6 +5511,12 @@ SUP_IMPL_SESSION=""
 SUP_IMPL_PROMPT=""
 SUP_IMPL_TIMEOUT=""
 typeset -a SUP_IMPL_EXTRA_ARGS
+# Handoff state: the per-item supervisor session in use, whether this
+# invocation launched the background summarizer, and its PID.
+SUP_SESSION_ID=""
+SUP_SESSION_ITEM=""   # the work item SUP_SESSION_ID is supervising
+SUP_HANDOFF_RAN=0
+SUMM_PID=""
 
 _sup_reset_overrides() {
     SUP_IMPL_AGENT=""
@@ -5465,6 +5614,195 @@ _sup_apply_grants() {
     return 0
 }
 
+# --- Supervisor handoff (cross-item memory) ----------------------------------
+#
+# The session id is all the shell needs: pi sessions are append-only JSONL
+# files at a discoverable path, so both READING the previous session (via
+# prd-sv transcript) and TAPPING the new one (appending one user message)
+# stay entirely in-house - no extensions, no extra processes beyond the
+# one-shot summarizer itself.
+
+_sup_handoff_dir() { print -r -- "${SESSION_DIR:-.}/supervisor/handoff" }
+
+# Newest on-disk pi session file for a session id (same discovery rule as the
+# tmux pane viewer / prd-sv). Empty when the session never ran here.
+_sup_session_file() {
+    local sid=$1 d f
+    [[ -z "$sid" ]] && return 1
+    d=$(_pi_sessions_dir)
+    [[ -d "$d" ]] || return 0
+    local -a cand
+    cand=("$d"/*_"$sid".jsonl(N))
+    (( ${#cand[@]} )) || return 0
+    f=$(ls -t -- "${cand[@]}" 2>/dev/null | head -1)
+    [[ -n "$f" ]] && print -r -- "$f"
+    return 0
+}
+
+# Soft shoulder-tap: append ONE user-role message to a pi session file. A
+# running process keeps its in-memory view, so this reaches the agent on its
+# NEXT invocation of that session (a retry round, the escalation chat) - the
+# "just in case" channel. Schema mirrors pi's own entries (id/parentId chain,
+# ISO timestamp); best-effort: any failure is silent and harmless.
+_sup_tap() {
+    local sid=$1 text=$2 f last parent nid entry
+    f=$(_sup_session_file "$sid")
+    [[ -n "$f" && -f "$f" ]] || return 0
+    parent=""
+    last=$(tail -n 1 "$f" 2>/dev/null)
+    [[ -n "$last" ]] && parent=$(print -r -- "$last" | jq -r '.id // empty' 2>/dev/null)
+    nid=$(printf '%08x' $(( (RANDOM << 15) | RANDOM )))
+    entry=$(jq -nc --arg nid "$nid" --arg pid "$parent" \
+        --arg ts "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" --arg text "$text" \
+        '{type:"message",id:$nid,parentId:(if $pid=="" then null else $pid end),
+          timestamp:$ts,message:{role:"user",content:[{type:"text",text:$text}]}}' 2>/dev/null) || return 0
+    [[ -n "$entry" ]] && print -r -- "$entry" >> "$f"
+    return 0
+}
+
+# Decide whether this supervisor invocation starts a NEW per-item session and,
+# if so, hand the previous one to the background summarizer. Idempotent across
+# rounds (same item -> same session id -> no-op) and across re-execs (state
+# lives on disk in the handoff dir). Sets SUP_HANDOFF_RAN=1 when a summarizer
+# was launched (used to conditionally mention the summaries file in the
+# supervisor's prompt).
+_sup_handoff_prepare() {
+    local ssid=$1 id=$2
+    SUP_HANDOFF_RAN=0
+    local hdir; hdir=$(_sup_handoff_dir)
+    mkdir -p "$hdir" 2>/dev/null || return 0
+    local state="$hdir/last_session"
+    local prev_sid="" prev_item=""
+    [[ -f "$state" ]] && IFS=$'\t' read -r prev_sid prev_item < "$state"
+    print -r -- "${ssid}"$'\t'"${id}" > "$state"
+    [[ -n "$prev_sid" && "$prev_sid" != "$ssid" ]] || return 0
+    [[ -n "$SUPERVISOR_SUMMARY_AGENT" ]] || return 0
+    _sup_launch_summary "$prev_sid" "$prev_item" "$ssid" "$id" && SUP_HANDOFF_RAN=1
+    return 0
+}
+
+# Launch the handoff summarizer in the background: condense a FINISHED
+# supervisor session (prev_sid, item prev_item) into the handoff summaries
+# file. Lazy mode (supervise_failure): launched just as the NEW supervisor
+# (new_sid, item new_item) starts diagnosing, so the two run in parallel; a
+# summary that lands mid-diagnosis taps the new session. Eager mode
+# (SUPERVISOR_SUMMARY_EAGER, run_item_and_check): new_sid is empty - there is
+# no successor yet to tap, the point is having the summary on disk before one
+# exists. Dumb-and-fast by design: condensed transcript in on stdin, summary
+# out on stdout, and the SHELL does every file write - the summarizer agent
+# needs no tools, no session, no thinking. Best-effort in every direction:
+# nothing here may block or fail the pipeline. Background summarizers
+# SERIALIZE (each waits out the previous one) so sections can never interleave
+# in summaries.md.
+_sup_launch_summary() {
+    local prev_sid=$1 prev_item=$2 new_sid=$3 new_item=$4
+    local hdir; hdir=$(_sup_handoff_dir)
+    local summaries="$hdir/summaries.md"
+    # One section per supervisor session; re-execs/resumes stay idempotent.
+    grep -qF "sid=$prev_sid" "$summaries" 2>/dev/null && return 1
+    if ! (( $+functions[$SUPERVISOR_SUMMARY_AGENT] )); then
+        _plog yellow HANDOFF "SUPERVISOR_SUMMARY_AGENT '$SUPERVISOR_SUMMARY_AGENT' is not a known wrapper - skipping handoff"
+        return 1
+    fi
+    if [[ -z "$(_sup_session_file "$prev_sid")" ]]; then
+        _plog yellow HANDOFF "no session file for $prev_sid - nothing to summarize"
+        return 1
+    fi
+    local logf="$hdir/summarizer-$(date +%Y%m%d-%H%M%S).log"
+    local prior_pid="$SUMM_PID"
+    (
+        trap 'exit 0' TERM INT HUP
+        # Serialize behind any running summarizer (bounded: its own watchdog
+        # is SUPERVISOR_SUMMARY_TIMEOUT, so 2x that is a generous ceiling).
+        if [[ -n "$prior_pid" ]]; then
+            local waited=0
+            while kill -0 "$prior_pid" 2>/dev/null && (( waited < SUPERVISOR_SUMMARY_TIMEOUT * 2 )); do
+                sleep 1
+                (( waited++ ))
+            done
+        fi
+        # Re-check the dedupe AFTER the wait: the summarizer we queued behind
+        # may have been for this very session.
+        grep -qF "sid=$prev_sid" "$summaries" 2>/dev/null && exit 0
+        # 1) Condensed transcript of the previous supervisor session. Keep the
+        #    tail if it must be cut: decisions and takeaways live at the end.
+        local tfile pfile out rc=0 f="" waited=0
+        tfile=$(mktemp -t prd-handoff.XXXXXX) || exit 0
+        "$PRD_SV" transcript "$prev_sid" > "$tfile" 2>>"$logf" || true
+        [[ -s "$tfile" ]] || { rm -f "$tfile"; exit 0; }
+        # 2) One-shot, sessionless, tool-free pass: instructions + transcript
+        #    on stdin, summary on stdout.
+        pfile=$(mktemp -t prd-handoff.XXXXXX) || { rm -f "$tfile"; exit 0; }
+        cat > "$pfile" <<'SUMEOF'
+You write ONE markdown handoff summary of a pipeline supervisor session for the
+supervisor session that comes after it. Below is the condensed transcript of the
+session (prompts, replies, tool calls with results). Output ONLY the summary body -
+no preamble, no code fence - with EXACTLY these sections, dense and factual, the
+whole thing under ~50 lines:
+
+## Incidents
+For each failure the supervisor handled: item id, failure class + severity,
+decision (retry_same / retry_fresh / replan / rebreakdown / escalate), one line
+of why, and the outcome if known.
+
+## State changes
+Files it edited or repaired, PRP amendments, tasks.json repairs, commits,
+quarantine refs (paths, not contents).
+
+## Unresolved
+Escalations and open threads; what the human was asked to do; still pending?
+
+## TAKEAWAYS (verbatim)
+Word-for-word quotes of any guidance the supervisor stated for future runs -
+phrases like "the takeaway for the next run", policy changes, "next time ...",
+lessons learned. If it stated none, write exactly: (none). Do NOT invent,
+improve, or add takeaways of your own - verbatim quotes only.
+
+--- CONDENSED TRANSCRIPT (oldest first) ---
+SUMEOF
+        tail -c 400000 "$tfile" >> "$pfile"
+        rm -f "$tfile"
+        out=$(PI_AGENT_TIMEOUT="$SUPERVISOR_SUMMARY_TIMEOUT" $SUPERVISOR_SUMMARY_AGENT --no-session < "$pfile" 2>>"$logf") || rc=$?
+        rm -f "$pfile"
+        if (( rc != 0 )) || [[ -z "$out" ]]; then
+            _plog yellow HANDOFF "summarizer produced nothing (exit $rc) - log: $logf"
+            exit 0
+        fi
+        # 3) Append the section (shell-owned; the agent writes nothing).
+        [[ -f "$summaries" ]] || print -r -- "# Supervisor handoff summaries" > "$summaries"
+        {
+            print -r -- ""
+            print -r -- "---"
+            print -r -- ""
+            print -r -- "## $(date -u +%Y-%m-%dT%H:%M:%SZ) - sid=$prev_sid - item ${prev_item:-?} - supervisor handoff"
+            print -r -- ""
+            print -r -- "$out"
+            print -r -- ""
+        } >> "$summaries"
+        _plog green HANDOFF "summary of $prev_sid appended to $summaries"
+        # 4) Soft tap on the new supervisor's session (lazy mode only - eager
+        #    has no successor to tap). Waits briefly for its session file to
+        #    appear; reaches the agent on its next re-invocation of that
+        #    session - harmless if it already finished.
+        if [[ -n "$new_sid" ]]; then
+            while (( waited < 30 )); do
+                f=$(_sup_session_file "$new_sid")
+                [[ -n "$f" ]] && break
+                sleep 1
+                (( waited++ ))
+            done
+            _sup_tap "$new_sid" "[PIPELINE ORCHESTRATOR - soft tap, FYI only] The handoff summary of the previous supervisor session (sid=$prev_sid, item ${prev_item:-?}) has landed: ${summaries:A} (newest section at the end). Consult it if it bears on your current diagnosis; otherwise carry on."
+        fi
+    ) >>"$logf" 2>&1 &
+    SUMM_PID=$!
+    if [[ -n "$new_sid" ]]; then
+        _plog cyan HANDOFF "summarizing previous supervisor session $prev_sid (item ${prev_item:-?}) in the background (PID $SUMM_PID) while the new one works"
+    else
+        _plog cyan HANDOFF "summarizing supervisor session $prev_sid (item ${prev_item:-?}) in the background (PID $SUMM_PID) - eager, ready before the next supervisor needs it"
+    fi
+    return 0
+}
+
 # Wake the supervisor for a failed attempt. On success (0) SUP_ACTION and
 # SUP_DECISION_FILE are set and the decision file is valid.
 # Usage: supervise_failure <round> <id> <dirname> <phase> <ms> <task> <subtask>
@@ -5475,7 +5813,37 @@ supervise_failure() {
     local -a prior; prior=("$sdir"/decision_*.json(N))
     local n=$(( ${#prior} + 1 ))
     local df="${sdir:A}/decision_$n.json"
-    local ssid="prd-supervisor-${SESSION_DIR:t}"
+    # One FRESH supervisor session per work item, resumed for that item's retry
+    # rounds (a new item gets a new session): the old sticky
+    # prd-supervisor-<session> id accumulated every item's diagnosis in one
+    # context until the supervisor burned tokens re-reading its own history.
+    # PRD_SUP_RUN_TAG makes the id unique per pipeline run, so re-running a
+    # failed item starts clean too and leans on the handoff summaries instead.
+    local key="${id//./}"
+    local ssid="prd-supervisor-${SESSION_DIR:t}-${key}-${PRD_SUP_RUN_TAG}"
+    SUP_SESSION_ID="$ssid"
+    SUP_SESSION_ITEM="$id"
+    # Cross-item memory: if this is a NEW session, the previous one is
+    # summarized in the background while this supervisor starts working.
+    _sup_handoff_prepare "$ssid" "$id"
+    local summaries="$(_sup_handoff_dir)/summaries.md"
+    local sup_memory=""
+    if [[ -f "$summaries" || "$SUP_HANDOFF_RAN" == 1 ]]; then
+        sup_memory="
+## PRIOR SUPERVISOR MEMORY (cross-item handoff)
+You are a per-item supervisor session: this conversation carries NOTHING from earlier
+work items. Condensed handoff summaries of previous supervisor sessions live at:
+  ${summaries:A}
+Read that FIRST when this failure resembles an earlier one, or when it records a
+standing policy for situations like this - each section's TAKEAWAYS are your
+predecessor's explicit guidance for the next run, with the same authority as your own
+past ruling (overrule only with a reason). The summary of the immediately-previous
+supervisor session is being written in parallel and may land while you work; if it
+does, a one-line note is appended to this session pointing at it. If YOU have standing
+guidance for future supervisor sessions, put it in the decision's \"takeaway\" field -
+it is carried forward verbatim.
+"
+    fi
     SUP_ACTION=""
     SUP_DECISION_FILE="$df"
     SUP_PRP_AMENDED=0
@@ -5491,6 +5859,7 @@ supervise_failure() {
     tree_state=$(git status --short 2>/dev/null | head -40)
 
     local tasks_bak prp_bak=""
+    local _tasks_kept=""
     tasks_bak=$(mktemp -t prd-sup-tasks.XXXXXX)
     cp -f "$TASKS_FILE" "$tasks_bak" 2>/dev/null
     if [[ -f "$dirname/PRP.md" ]]; then
@@ -5515,6 +5884,21 @@ or an API was flaky; a watchdog fired while the agent was still making progress.
 cause would look silly or unnecessary to that senior engineer, remove the obstacle and get
 the item moving. Do not escalate what you can safely fix; do not "fix" what you cannot.
 
+Your PRIME DIRECTIVE: keep the pipeline moving. Fix the task that failed if you can,
+ignore the red tape, we need to get moving. If you cannot find a solution you feel good
+about, ping the human (escalate).
+
+IMPORTANT CONTEXT: the strict rules you will see referenced around this pipeline - agents
+must never touch anything under $PLAN_DIR/, never edit tasks.json, never commit - are
+guardrails for the grunt-work RESEARCH and IMPLEMENTATION agents. They exist so those
+agents cannot ACCIDENTALLY wreck pipeline state; the files are NOT sacred, and those rules
+do NOT fully bind you. You are the one agent trusted with judgement calls. This job exists
+precisely so a human does NOT have to step in for trivial repairs: past supervisors
+escalated failures whose fix was running the project formatter over a plan file, restoring
+files an agent wiped, or making the next commit - all things you can just DO yourself
+(see YOUR AUTHORITY). Escalate what you cannot fix or should not decide alone; never
+escalate red tape.
+
 ## THE INCIDENT
 - Item: $(get_scope_name) $id - $(get_item_title "${@:4}")
 - Failure kind reported by the orchestrator: ${ITEM_FAIL_KIND:-unknown}
@@ -5524,7 +5908,7 @@ the item moving. Do not escalate what you can safely fix; do not "fix" what you 
 - Earlier decisions on this item:
 $history
 ${human:+- $human
-}
+}$sup_memory
 ## WHERE THINGS ARE
 - Project root (your cwd): $PWD
 - The item's PRP (implementation plan): $dirname/PRP.md
@@ -5568,15 +5952,19 @@ and rate "severity" (low | medium | high | critical) by combined severity, compl
 
 ## DECIDE ("action") - prefer the first one that truly fits
   retry_same   Resume the SAME agent session with your guidance. The default for tooling,
-               constraints, hang, network and most implementation failures. You MAY amend
-               the PRP ($dirname/PRP.md) first, but ONLY with MINOR, PROCEDURAL changes:
-               how to run a command non-interactively, which tool to use, a relaxed or
-               clarified procedural rule, a corrected path, an ordering/strategy tweak. You
-               may NOT make SUBSTANTIVE changes: scope, requirements, acceptance criteria,
-               required tests or anything the PRD mandates stay exactly as they are. Put
-               every amendment under a "## Supervisor Amendments" heading at the END of the
-               PRP (date + reason); do not rewrite the plan. Larger edits are rejected by
-               the orchestrator and turned into a replan.
+               constraints, hang, network and most implementation failures. Fix whatever
+               you can yourself FIRST (see YOUR AUTHORITY), then resume the agent. PRP
+               edits must stay MEANING-PRESERVING: procedural tweaks (how to run a
+               command non-interactively, which tool to use, a relaxed procedural rule,
+               a corrected path, an ordering/strategy hint) or pure formatting so the file
+               passes the project's gates (declare it via prp_amendment_kind). Scope,
+               requirements, acceptance criteria, required tests - anything the PRD
+               mandates - stay exactly as they are; changing those is a replan. Put
+               manual amendments under a "## Supervisor Amendments" heading at the END
+               of the PRP (date + reason); a formatter's output may replace the file's
+               formatting wholesale instead. The orchestrator caps manual/procedural
+               edits at $SUPERVISOR_PRP_MAX_DIFF changed lines; declared formatting is
+               not capped. Either way the human is notified.
   retry_fresh  You no longer trust this agent session (polluted context, bad habits, weak
                model for this item). A fresh agent starts over on the same PRP with your
                briefing. Optional: "agent" (another wrapper from '$PRD_SV caps'),
@@ -5589,28 +5977,103 @@ and rate "severity" (low | medium | high | critical) by combined severity, compl
   escalate     Only a human can unblock this: a missing credential/permission, a real PRD
                contradiction, an external outage that will not clear, a decision that is not
                yours to make, or you are simply not confident any agent should proceed.
-               The human is pinged immediately.
+               The human is pinged immediately, and an interactive chat on YOUR session
+               opens in a tmux window so they can talk it through with full context.
 "grants" (retry_same / retry_fresh), all optional: {"mcp_servers": [names], "skills": [names],
 "timeout_seconds": N}. Grant a capability only if it exists in '$PRD_SV caps', is actually
 needed, and is safe. NEVER put a secret value in any file or prompt, never weaken security
 controls, never grant what the project's own rules forbid: a missing credential is an
 escalation, not something to work around.
 
-## HARD LIMITS
-- Do NOT implement the item yourself and do not edit source files. You diagnose and direct.
-- The only file you may modify is $dirname/PRP.md (minor/procedural amendments, as above).
-- Never edit the PRD, any PRD companion doc, tasks.json, or anything else under $PLAN_DIR/.
-- Never run prd / run-prd.sh / tsk. Never commit, stash, reset or clean the git tree.
+## YOUR AUTHORITY - deliberately broader than the grunt-work agents
+
+You have DOMINION over the other agents. They are your subordinates: their commits,
+their files, everything they produced in this run are work products you may correct at
+will. The local repository and everything under $PLAN_DIR/ as they stand RIGHT NOW are
+yours to set right.
+
+You may, with your own hands, anything that keeps or restores MEANING (not just the
+PRP - any file under $PLAN_DIR/, i.e. PRPs, research notes, session docs, tasks.json):
+- Edit any file under $PLAN_DIR/, including running the project's own formatters /
+  linters over plan files so they pass the project's validation gates.
+- Make subtle, meaning-preserving tweaks: formatting, table alignment, corrected paths,
+  positional ID/numbering fixes, boilerplate fixes.
+- Repair pipeline state: fix a corrupted tasks.json (valid JSON, same schema, keep every
+  item's status), restore a file an agent deleted or wiped (git show HEAD:<path>),
+  re-create a lost PRP from its research notes.
+- Git: you have DOMINION over the local repo as it stands in THIS run. New commits,
+  amending the pipeline's own commits from this run, re-adding, moving or restoring
+  files, reorganizing whatever the grunt agents got wrong - all yours. EXAMPLES
+  (illustrative, NOT exhaustive): files were missed during a commit -> amend that
+  commit with them; a file was committed in the wrong location -> put it where it
+  belongs and remove the stray copy (amend or follow-up commit); files were wrongly
+  deleted -> restore them and commit the restore; a commit's content is a mess ->
+  redo it cleanly. The ONE hard wall is the remote: NEVER push, never authenticate to
+  a remote. Never bypass git hooks - no --no-verify, no HUSKY=0 / skip-hook env vars;
+  hooks always run. Never rewrite commits from BEFORE this run started: amend and
+  reorganize only what this run itself produced. Bookkeeping: if you repair tasks.json
+  or restore a wiped pipeline file, COMMIT the repair - the orchestrator restores
+  tasks.json from HEAD between attempts and an uncommitted repair will be silently
+  undone. Prefer plain "git commit -m ..." (do not run stagecoach; the orchestrator
+  owns it, and a background commit may briefly hold the git index lock - if you see
+  ".git/index.lock exists", wait a few seconds and retry).
+- Report every path you edited in the decision JSON's files_modified array. Formatting
+  and text-only edits do NOT need pre-approval - they just get reported to the human.
+"refresh_prd_baseline": true only when the spec files were LEGITIMATELY changed (the
+human edited them, or authorized a change in the interactive chat) and you want the
+orchestrator to re-hash prd_snapshot.md from the current spec instead of the next run
+wedging on "PRD has changed". The refresh runs AFTER the enforcement pass, so it can
+only capture human-authored content - it can never bake your own (reverted) spec edit
+into the baseline.
+
+Still NOT yours (real limits, not red tape):
+- Do NOT implement the item yourself and do not edit source files: you fix pipeline
+  state and obstacles, not the product.
+- Never edit the PRD or any PRD companion doc - the spec is human-owned.
+- Never change a PRP's SUBSTANCE (scope, requirements, acceptance criteria, mandated
+  tests): meaning-preserving edits are yours, meaning changes are a replan.
+- Never run prd / run-prd.sh / tsk - the orchestrator owns the loop and task statuses.
+- Never push, never authenticate to a remote - the remote is the one hard wall.
+- Never bypass git hooks (no --no-verify, no skip-hook env vars) and never rewrite
+  commits from before this run started: only this run's own output is yours to redo.
+- Never put a secret in any file or prompt; a missing credential is an escalation.
+
+## THE SPEC - question it freely, never edit it alone
+
+The spec is $PRD_FILE plus every companion doc it pulls in via @-includes (the resolved
+PRD the pipeline hashes):
+${PRD_PROTECTED_PROMPT_TXT:-  - every file listed in the PRD_PROTECTED environment variable}
+You may QUESTION the spec any time - class it "spec", put it in root_cause, escalate
+with the proposed change. A wrong spec is the pipeline's most expensive defect and
+finding one is good work. But in a HEADLESS call like this one you cannot edit spec
+files AT ALL, however trivial the edit looks: every edit is auto-reverted and stashed,
+and even a baseline re-hash would just re-bake the ORIGINAL content - your edit is
+deliberately lost. The ONLY path to a real spec change: a human explicitly authorizes
+it in the INTERACTIVE escalation chat (that chat session is deliberately unfenced,
+because the human is present in it). And after ANY real spec change - authorized by you
+in the chat, or made by the human directly - the session's prd_snapshot.md must be
+RE-HASHED or the next run wedges on "PRD has changed": the snapshot hash expands
+@-includes and is computed only by the orchestrator, so request it from the containing
+script - either tell the human to run "prd --accept-prd-changes" (after a chat), or,
+when you find the spec already legitimately changed mid-run (the human edited it in
+their editor), set "refresh_prd_baseline": true in this decision and the orchestrator
+re-hashes it for you. Never edit the spec and never request a re-hash to cover your own
+spec edit - enforcement runs before your decision is read, so your edit is already gone
+and only HUMAN-authored content can ever be baked into the baseline.
 
 ## OUTPUT - write exactly this JSON (with your file-writing tool) to:
   $df
 {
   "class": "...", "severity": "...",
   "summary": "one or two plain sentences: what went wrong",
+  "takeaway": "optional standing guidance for FUTURE supervisor sessions, carried verbatim into the handoff summaries (empty when none)",
   "root_cause": "the specific cause, with the evidence you found (command, file, error)",
   "action": "retry_same | retry_fresh | replan | rebreakdown | escalate",
   "agent_guidance": "retry_*: the message the agent will receive - concrete and actionable (what failed, why, exactly what to do instead). replan: the feedback for the research agent.",
   "prp_amended": false,
+  "prp_amendment_kind": "procedural",
+  "files_modified": [],
+  "refresh_prd_baseline": false,
   "agent": "",
   "reset_worktree": false,
   "grants": {"mcp_servers": [], "skills": [], "timeout_seconds": 0},
@@ -5622,6 +6085,13 @@ escalation, not something to work around.
 Set "halt_pipeline": true (escalate only) when continuing with the remaining independent
 items would be unsafe or pointless (e.g. the build is broken for everyone). Then reply with
 a two-line summary of your decision.
+
+"prp_amendment_kind": "procedural" for small manual PRP tweaks (capped at
+$SUPERVISOR_PRP_MAX_DIFF changed lines by the orchestrator) or "formatting" when your PRP
+edit was purely presentational (formatter output, table reflow, whitespace) - the cap is
+waived and the human is pinged with the diff. "files_modified": every path you edited
+yourself while handling this failure (beyond the decision file) - the human gets an
+informational ping; meaning-preserving repairs need reporting, not pre-approval.
 SUPERVISOR_EOF
 )
     _plog magenta SUPERVISOR "Waking the supervisor ($SUPERVISOR_AGENT) for $id — ${ITEM_FAIL_KIND:-failure}: ${ITEM_FAIL_DETAIL:-no detail} (round $round/$SUPERVISOR_MAX_ROUNDS)"
@@ -5635,10 +6105,21 @@ SUPERVISOR_EOF
             $SUPERVISOR_AGENT --thinking xhigh --session-id "$ssid"
     fi
 
-    # tasks.json is the orchestrator's: undo anything the supervisor did to it.
+    # tasks.json: the supervisor MAY repair it under its broader mandate (fix
+    # corruption, restore content an agent wiped, renumber drifted IDs - see
+    # YOUR AUTHORITY in its prompt). Keep its version when it is still a valid
+    # task tree; revert only when it broke the file. The pre-decision copy is
+    # preserved next to the decision either way.
     if [[ -s "$tasks_bak" ]] && ! cmp -s "$tasks_bak" "$TASKS_FILE"; then
-        _plog red PROTECT "Supervisor modified $TASKS_FILE — reverted."
-        cp -f "$tasks_bak" "$TASKS_FILE"
+        if jq -e '(.backlog | type == "array") and (.backlog | length > 0)' "$TASKS_FILE" >/dev/null 2>&1; then
+            _plog cyan SUPERVISOR "Supervisor edited $TASKS_FILE directly — kept (still a valid task tree); pre-decision copy at $sdir/tasks.before-decision_$n.json"
+            cp -f "$tasks_bak" "$sdir/tasks.before-decision_$n.json"
+            canonicalize_task_ids "$TASKS_FILE" "$SESSION_DIR" quiet
+            _tasks_kept=1
+        else
+            _plog red PROTECT "Supervisor's $TASKS_FILE edit is not a valid task tree — reverted."
+            cp -f "$tasks_bak" "$TASKS_FILE"
+        fi
     fi
     rm -f "$tasks_bak"
     # The PRP must survive, and an amendment must stay minor.
@@ -5657,10 +6138,11 @@ SUPERVISOR_EOF
         if cmp -s "$prp_bak" "$dirname/PRP.md"; then
             rm -f "$prp_bak"
         else
-            local changed
+            local changed prp_kind
             changed=$(diff -U0 "$prp_bak" "$dirname/PRP.md" 2>/dev/null | grep -c '^[+-][^+-]')
+            prp_kind=$(jq -r '.prp_amendment_kind // "procedural"' "$df" 2>/dev/null)
             diff -u "$prp_bak" "$dirname/PRP.md" > "$sdir/prp_amendment_$n.diff" 2>/dev/null
-            if (( changed > SUPERVISOR_PRP_MAX_DIFF )); then
+            if (( changed > SUPERVISOR_PRP_MAX_DIFF )) && [[ "$prp_kind" != "formatting" ]]; then
                 cp -f "$prp_bak" "$dirname/PRP.md"
                 _plog yellow SUPERVISOR "PRP amendment was $changed changed lines (limit $SUPERVISOR_PRP_MAX_DIFF = minor/procedural only) — rejected and reverted; proposal kept at $sdir/prp_amendment_$n.diff"
                 if [[ "$SUP_ACTION" == retry_* ]]; then
@@ -5669,9 +6151,44 @@ SUPERVISOR_EOF
                 fi
             else
                 SUP_PRP_AMENDED=1
-                _plog cyan SUPERVISOR "PRP amended by the supervisor ($changed changed lines): $sdir/prp_amendment_$n.diff"
+                if [[ "$prp_kind" == "formatting" ]]; then
+                    _plog cyan SUPERVISOR "PRP reformatted by the supervisor ($changed changed lines, kind=formatting — line cap waived, human notified): $sdir/prp_amendment_$n.diff"
+                else
+                    _plog cyan SUPERVISOR "PRP amended by the supervisor ($changed changed lines): $sdir/prp_amendment_$n.diff"
+                fi
             fi
         fi
+    fi
+    # Requested PRD baseline re-hash ("refresh_prd_baseline": true in the decision).
+    # Regenerates prd_snapshot.md + prd_manifest.txt from the CURRENT on-disk spec,
+    # mirroring prd --accept-prd-changes. Safe by construction: prd_protect_enforce
+    # has already run (inside the agent wrapper) and reverted+stashed any spec edit
+    # the supervisor itself made during the call - so this can only absorb
+    # HUMAN-authored spec changes (editor / authorized chat) and can never bake a
+    # forbidden agent edit into the baseline.
+    if [[ "$(jq -r '.refresh_prd_baseline // false' "$df" 2>/dev/null)" == "true" ]] && [[ -f "$PRD_FILE" ]]; then
+        rm -f "$SESSION_DIR/.pending_delta_hash"
+        write_resolved_prd "$SESSION_DIR/prd_snapshot.md"
+        await_inflight_commit
+        git add "$SESSION_DIR/prd_snapshot.md" "$SESSION_DIR/prd_manifest.txt" 2>/dev/null
+        git commit -q -m "Supervisor: refresh PRD baseline (human-authorized spec change)" -- "$SESSION_DIR/prd_snapshot.md" "$SESSION_DIR/prd_manifest.txt" &>/dev/null || true
+        _plog cyan SUPERVISOR "PRD baseline re-hashed from the current spec (prd_snapshot.md + prd_manifest.txt refreshed)."
+    fi
+    # Transparency: report every file the supervisor edited itself (declared in
+    # the decision's files_modified, plus any kept tasks.json repair) to the
+    # human. Informational ping only — meaning-preserving repairs need
+    # reporting, not pre-approval.
+    local -a _fmods
+    _fmods=(${(f)"$(jq -r '(.files_modified // [])[]' "$df" 2>/dev/null)"})
+    if [[ -n "$_tasks_kept" ]] && (( ${_fmods[(Ie)$TASKS_FILE]} == 0 )); then
+        _fmods+=("$TASKS_FILE")
+    fi
+    if (( ${#_fmods} )); then
+        _plog cyan SUPERVISOR "Supervisor also fixed pipeline state directly (reported to the human): ${(j:, :)_fmods}"
+        local _fmsg="" _f
+        for _f in "${_fmods[@]}"; do _fmsg+="- \`$_f\`"$'\n'; done
+        notify_human ":wrench: prd supervisor \`${PWD:t}\` (session \`${SESSION_DIR:t}\`) edited files while resolving **$id**:
+${_fmsg}Informational only — meaning-preserving repairs/formatting to keep the pipeline moving. Decision details: \`${df:A}\`" || true
     fi
     _plog magenta SUPERVISOR "Decision for $id: $(jq -r '"\(.class // "?") / \(.severity // "?")"' "$df") → $SUP_ACTION"
     _plog magenta SUPERVISOR "  $(jq -r '.summary' "$df")"
@@ -5686,6 +6203,45 @@ prd_reexec() {
     [[ -n "$PRD_PROTECT_TMP" ]] && rm -rf "$PRD_PROTECT_TMP"
     [[ "$PRP_PIPELINE_RUNNING" == "$$" ]] && unset PRP_PIPELINE_RUNNING
     exec "$PRD_SELF" "${PRD_ORIG_ARGS[@]}"
+}
+
+# Best-effort: open an INTERACTIVE pi chat on the supervisor's own session so
+# the human can drop in and continue the diagnosis conversation with full
+# context after reading the Mattermost ping / ESCALATION.md. Reuses the exact
+# session id the supervisor runs under (--session-id continues a session), so
+# the chat starts where the diagnosis ended. Opened with the pipeline's cwd —
+# pi sessions are keyed by cwd — and deliberately NOT tracked by the
+# viewer-pane machinery: this window must outlive the pipeline run. The chat
+# session is deliberately UNFENCED (PRD_PROTECTED & co. are unset for it): a
+# human is present in it, which is what makes a spec edit there legitimate —
+# the supervisor is only allowed to edit spec files with that human's explicit
+# authorization, headless attempts are auto-reverted by the enforcement layer.
+# Silent no-op without tmux or when disabled. Prints the window name on success.
+_sup_open_escalation_chat() {   # <item-id> <escalation-md-path>
+    local id=$1 esc=$2
+    [[ "$SUPERVISOR_ESCALATE_CHAT" == "true" ]] || return 1
+    (( $+commands[tmux] )) || return 1
+    local wname="prd-escalate-${id//./}"
+    # Continue THIS item's per-item supervisor session (see supervise_failure);
+    # fall back to the legacy sticky id only if none was started this run.
+    local ssid="${SUP_SESSION_ID:-prd-supervisor-${SESSION_DIR:t}}"
+    local -a tflag
+    if [[ -n "$TMUX" ]]; then
+        tflag=()
+    elif [[ -n "$PRD_TMUX_WIN" ]]; then
+        tflag=(-t "$PRD_TMUX_WIN")
+    else
+        return 1
+    fi
+    # One chat window per item: reuse it if it already exists (any session).
+    if tmux list-windows -a -F '#W' 2>/dev/null | grep -qxF "$wname"; then
+        print -r -- "$wname"
+        return 0
+    fi
+    local cmd="printf '%s\\n' '=== PIPELINE SUPERVISOR ESCALATION: $id ===' 'Interactive pi continuing the supervisor session $ssid' 'Full escalation: $esc' 'NOTICE: this chat is unfenced (a human is present). Spec files may be' 'edited ONLY with this humans explicit authorization; afterwards re-hash the' 'baseline with: prd --accept-prd-changes' '' ; cat '$esc' ; exec env -u PRD_PROTECTED -u PRD_PROPOSED -u PRD_PROTECTED_REDIRECT pi --session-id '$ssid'"
+    tmux new-window -c "$PWD" -n "$wname" "${tflag[@]}" "$cmd" >/dev/null 2>&1 || return 1
+    print -r -- "$wname"
+    return 0
 }
 
 # The "escalate" remedy: mark Failed, hold dependents, set the work aside,
@@ -5770,6 +6326,7 @@ ${declared:-(no other item depends on $id)}
 
 ## Evidence
 - Supervisor decision: ${df:-(none)}
+- Supervisor session (this item): ${SUP_SESSION_ID:-prd-supervisor-${SESSION_DIR:t}}
 - Failed attempt output: ${ITEM_FAIL_LOG:-(not captured)}
 - Partial work set aside at: ${QUARANTINE_REF:-(nothing to set aside)}
 - Agent history: \`$PRD_SV transcript prd-impl-${dirname:t} --last 40\`
@@ -5779,11 +6336,32 @@ ${declared:-(no other item depends on $id)}
 2. Optional: write guidance for the agents into \`$sdir/HUMAN_NOTES.md\` (it is handed to
    the supervisor and to the implementing agent, and overrides the PRP where they conflict).
 3. \`prd task next-failed --retry && prd\`
+4. If spec files changed during the escalation chat (you authorized the supervisor to
+   edit them), re-hash the baseline first: \`prd --accept-prd-changes\`
 ESC_EOF
+    # Drop-in chat: open an interactive pi session continuing the supervisor's
+    # own diagnosis in a new tmux window (best-effort, see the function). The
+    # human reads the Mattermost ping / ESCALATION.md, then just types.
+    local chat_win=""
+    chat_win=$(_sup_open_escalation_chat "$id" "$esc") || chat_win=""
+    if [[ -n "$chat_win" ]]; then
+        {
+            print -r -- ""
+            print -r -- "## Live chat"
+            print -r -- "An interactive pi session continuing the supervisor's diagnosis is open in"
+            print -r -- "tmux window '$chat_win' (pi --session-id ${SUP_SESSION_ID:-prd-supervisor-${SESSION_DIR:t}}). Drop in"
+            print -r -- "there to discuss; the window survives this pipeline run."
+        } >> "$esc"
+    fi
     print -P "\n%F{red}%B[ESCALATE]%b%f %B$id needs a human%b ($class / $severity)"
     print -r -- "           $summary"
     print -r -- "           Needed: $human"
     print -r -- "           Details: $esc"
+    [[ -n "$chat_win" ]] && print -r -- "           Chat: tmux window '$chat_win' (interactive pi on the supervisor's session)"
+    local chat_line=""
+    if [[ -n "$chat_win" ]]; then
+        chat_line="**Chat:** drop into tmux window \`$chat_win\` — interactive pi on the supervisor's own session; just type to continue the diagnosis."
+    fi
     local msg=":rotating_light: **prd pipeline needs you** — \`${PWD:t}\` · session \`${SESSION_DIR:t}\`
 **Item:** \`$id\` — $(jq -r --arg iid "$id" '[.. | objects | select(.id? == $iid) | .title // ""][0] // ""' "$TASKS_FILE" 2>/dev/null)
 **Class / severity:** $class / $severity
@@ -5791,7 +6369,8 @@ ESC_EOF
 **What I need from you:** $human
 **Held behind it:** ${declared:-nothing else}
 **Pipeline:** $([[ "$halt" == "true" ]] && print "HALTED" || print "continuing with independent items")
-**Details:** \`${esc:A}\`
+${chat_line:+$chat_line
+}**Details:** \`${esc:A}\`
 Resume: \`prd task next-failed --retry && prd\`"
     if notify_human "$msg"; then
         _plog green ESCALATE "Human pinged on Mattermost."
@@ -6141,6 +6720,14 @@ run_item_and_check() {
         [[ $rc -eq 2 ]] || break
         print -P "%F{cyan}[RETRY]%f $1 hit an implementation issue — re-attempting in place (no advance) per the no-gaps invariant."
     done
+    # Eager handoff (SUPERVISOR_SUMMARY_EAGER): this item's supervision just
+    # ended - summarize its supervisor session NOW, in the background, so the
+    # next supervisor (this run or the next) starts with it already on disk
+    # instead of racing it. Lazy mode leaves that to the next session's
+    # invocation (supervise_failure). Repeated fires are a one-grep no-op
+    # (dedupe by sid), and a background launch never holds up the pipeline.
+    [[ "$SUPERVISOR_SUMMARY_EAGER" == "true" && -n "$SUP_SESSION_ID" ]] && \
+        _sup_launch_summary "$SUP_SESSION_ID" "$SUP_SESSION_ITEM" "" ""
     if ! handle_item_result "$rc" "$1"; then
         [[ -n "$RESEARCH_PID" ]] && kill -TERM "$RESEARCH_PID" 2>/dev/null
         print -P "%F{blue}[GIT]%f Persisting current state before halt..."
@@ -7108,8 +7695,9 @@ restore_critical_files() {
 
 # --- Deterministic protected-spec backstop (layer 2; see compute_prd_protection) ---
 #
-# prd-protect.ts blocks protected writes at the pi tool boundary, but it is a
-# fence, not a vault (bash screening is heuristic). This backstop is the
+# prd-protect.ts redirects write/edit on protected paths to spec_proposals/ and
+# reverts bash mutations per tool call, but it is a fence, not a vault
+# (concurrent parallel tool calls share one snapshot). This backstop is the
 # deterministic layer: snapshot the protected files BEFORE each agent
 # invocation, then enforce AFTER — any file whose content changed gets its
 # rejected edit STASHED (nothing is ever lost) under
@@ -7183,7 +7771,112 @@ prd_protect_enforce() {
 # Bounded (COMMIT_RETRY_MAX) with exponential backoff so a genuinely-down API
 # can't stall the pipeline forever. On exhaustion we fall back to a plain
 # `git commit` so a completed item's changes are never stranded uncommitted —
-# the same orphan risk the [RECOVERY] path in execute_item guards against.
+# the same orphan risk the [RECOVERY] path in execute_item guards against —
+# AND wake the failure supervisor (supervise_commit_failure): the commit
+# process is known error-prone, and a full run of failures is a systematic
+# finding worth a diagnosis even when the fallback saved the work (otherwise
+# every later commit silently degrades to "chore: fallback" messages forever).
+# In the background commit subshell this runs inside the tracked COMMIT_BG_PID,
+# so the next smart_commit / the EXIT trap wait the supervision out via
+# await_inflight_commit — commit serialization naturally covers it.
+#
+# Wake the failure supervisor when the stagecoach commit retry budget
+# (COMMIT_RETRY_MAX) is exhausted. Same rules as any other supervisor session:
+#   * RE-USES the SAME per-item supervisor session as the current work scope
+#     item's other failures (the session id is deterministic from item + run
+#     tag, so implementation failures and commit failures of one item share a
+#     conversation); a commit outside the execution loop (validation stage)
+#     falls back to the session itself.
+#   * Gets the standard diagnosis prompt + prd-sv toolbox + authority —
+#     including making the commit with its own hands when the fallback could
+#     not (clear a stale index.lock, repair state, plain `git commit`).
+#   * Writes decision_N.json next to the item's other decisions; escalation
+#     goes through the normal ESCALATION.md / Mattermost / tmux-chat path and
+#     marks the item Failed (its work is not persisted — same semantics as any
+#     other escalated failure).
+# Decisions that make no sense for a commit failure (replan / rebreakdown —
+# the work is done, only the commit failed; re-execs from this background
+# subshell would be catastrophic) are honoured as "supervisor intervened";
+# the caller then makes one final salvage commit attempt.
+# Usage: supervise_commit_failure <stagecoach-exit> <attempts> <fallback-committed true|false>
+supervise_commit_failure() {
+    local sc_rc=$1 attempts=$2 fb_committed=$3
+    # This subshell IS the in-flight commit ($COMMIT_BG_PID was inherited
+    # pointing at ourselves): clear it so await_inflight_commit /
+    # quarantine_item_work never try to wait on our own pid.
+    COMMIT_BG_PID=""
+    # Recursion guard: _sup_escalate's halt path calls smart_commit, whose
+    # commit could exhaust its budget again and re-enter supervision while
+    # the supervisor is already on it. Shell vars are inherited by nested
+    # commit subshells, so this holds across the nesting; the parent's copy
+    # is untouched (this is a subshell-local set), so later items supervise
+    # normally.
+    [[ "${_COMMIT_SUP_ACTIVE:-0}" == "1" ]] && return 0
+    _COMMIT_SUP_ACTIVE=1
+    [[ -n "$SESSION_DIR" ]] || return 0
+    supervisor_enabled || return 0
+    [[ "$SHUTDOWN_REQUESTED" == "true" ]] && return 0
+
+    # Current work scope item: the item being executed when the commit was
+    # staged (CURRENT_PROCESSING_ID, set by execute_item), falling back to
+    # the session itself for commits outside the execution loop.
+    local id="${CURRENT_PROCESSING_ID:-}"
+    local dirname=""
+    if [[ -n "$id" && -d "$SESSION_DIR/${id//./}" ]]; then
+        dirname="$SESSION_DIR/${id//./}"
+    else
+        id="session"
+        dirname="$SESSION_DIR"
+    fi
+    # Item coordinates (title lookup in the supervisor prompt).
+    local p=1 m=1 t=1 s=1
+    [[ "$id" =~ P([0-9]+) ]] && p=${match[1]}
+    [[ "$id" =~ \.M([0-9]+) ]] && m=${match[1]}
+    [[ "$id" =~ \.T([0-9]+) ]] && t=${match[1]}
+    [[ "$id" =~ \.S([0-9]+) ]] && s=${match[1]}
+
+    if [[ "$fb_committed" == "true" ]]; then
+        _item_fail_note "$dirname" commit_failed "stagecoach commit generation failed $attempts time(s) (last exit $sc_rc). The fallback plain commit saved the staged work, but the commit process is now failing systematically: diagnose why (stagecoach config/auth/API) so later commits get real messages again." "$COMMIT_BG_LOG"
+    else
+        _item_fail_note "$dirname" commit_failed "stagecoach commit generation failed $attempts time(s) (last exit $sc_rc) AND the fallback plain git commit failed — the staged work for this item is at risk of being orphaned. Salvage it (you may commit it yourself)." "$COMMIT_BG_LOG"
+    fi
+
+    print -P "%F{magenta}[GIT]%f Commit retry budget exhausted — waking the failure supervisor ($SUPERVISOR_AGENT) for $id (same session as this item's other failures)." >&"$PRD_TTY_FD"
+    local -a _prior
+    _prior=("$dirname/supervisor"/decision_*.json(N))
+    local _why=""
+    if ! supervise_failure $(( ${#_prior} + 1 )) "$id" "$dirname" "$p" "$m" "$t" "$s"; then
+        [[ "$SHUTDOWN_REQUESTED" == "true" ]] && return 0
+        _why="The supervisor could not produce a decision for the commit failure (stagecoach exit $sc_rc after $attempts attempts; fallback commit: $fb_committed)."
+    elif [[ "$SUP_ACTION" == "escalate" ]]; then
+        _why="Commit failure escalated by the supervisor: $(jq -r '.summary // ""' "$SUP_DECISION_FILE" 2>/dev/null)"
+    else
+        print -P "%F{cyan}[GIT]%f Supervisor ruled '$SUP_ACTION' for the commit failure — proceeding to the salvage attempt." >&"$PRD_TTY_FD"
+        return 0
+    fi
+    if [[ "$id" == "session" ]]; then
+        # Session-level commit (no current work item): nothing to mark Failed
+        # or quarantine — record the escalation and ping the human directly.
+        mkdir -p "$SESSION_DIR/supervisor"
+        local esc="$SESSION_DIR/supervisor/ESCALATION-commit.md"
+        {
+            print -r -- "# ESCALATION — commit failure (session-level)"
+            print -r -- "- When: $(date '+%Y-%m-%d %H:%M:%S')"
+            print -r -- "- stagecoach exit $sc_rc after $attempts attempts; fallback commit: $fb_committed"
+            print -r -- ""
+            print -r -- "$_why"
+            print -r -- ""
+            print -r -- "Commit log: ${COMMIT_BG_LOG}"
+        } > "$esc"
+        notify_human ":rotating_light: **prd pipeline commit failure** — \`${PWD:t}\` · session \`${SESSION_DIR:t}\`: $_why Details: \`${esc:A}\`" || true
+        print -P "%F{red}%B[ESCALATE]%b%f Commit failure needs a human: $_why"
+        print -r -- "           Details: $esc"
+        return 1
+    fi
+    _sup_escalate "$id" "$dirname" "$_why"
+    return 1
+}
+
 run_commit_with_retry() {
     local n=1
     local delay=$COMMIT_RETRY_DELAY
@@ -7199,15 +7892,32 @@ run_commit_with_retry() {
             print -P "%F{red}[GIT]%f stagecoach failed after $n attempt(s) (last exit $rc)."
             # Last resort: preserve the staged work with a clearly-labeled commit so
             # the pipeline never orphans a completed item. Amend/reword later.
+            local fb_committed=false
             if git diff --staged --quiet 2>/dev/null; then
                 print -P "%F{yellow}[GIT]%f Nothing staged after stagecoach failure; leaving index as-is."
+            elif git commit -m "chore: stagecoach commit-gen failed (exit $rc); fallback commit" &>/dev/null; then
+                fb_committed=true
+                print -P "%F{yellow}[GIT]%f Fallback commit created (reword later). Original stagecoach exit: $rc"
+            else
+                print -P "%F{red}[GIT]%f Fallback commit also failed. Staged changes remain in the index."
+            fi
+            # Retry budget exhausted — the commit process failed enough times
+            # to meet the threshold: hand it to the failure supervisor (same
+            # per-item supervisor session as any other failure of the current
+            # work scope item; see supervise_commit_failure above).
+            supervise_commit_failure "$rc" "$n" "$fb_committed"
+            # The supervisor may have removed the blocker (or committed the
+            # staged work itself): one salvage attempt for whatever is still
+            # staged, so completed work is never left orphaned in the index.
+            if [[ "$fb_committed" != true ]] && ! git diff --staged --quiet 2>/dev/null; then
+                if git commit -m "chore: commit salvaged after supervisor intervention (stagecoach exit $rc)" &>/dev/null; then
+                    print -P "%F{yellow}[GIT]%f Salvage commit created after supervisor intervention."
+                    return 0
+                fi
+                print -P "%F{red}[GIT]%f Staged changes remain uncommitted in the index."
                 return $rc
             fi
-            if git commit -m "chore: stagecoach commit-gen failed (exit $rc); fallback commit" &>/dev/null; then
-                print -P "%F{yellow}[GIT]%f Fallback commit created (reword later). Original stagecoach exit: $rc"
-                return 0
-            fi
-            print -P "%F{red}[GIT]%f Fallback commit also failed. Staged changes remain in the index."
+            [[ "$fb_committed" == true ]] && return 0
             return $rc
         fi
 
@@ -7294,7 +8004,11 @@ smart_commit() {
     prd_protect_enforce "pre-commit"
     git add -A
 
-    # Restore PRD.md / PRP.md if an agent deleted them (see restore_critical_files)
+    # Surface captured spec proposals: prd-protect.ts diverted agent edits of
+    # protected PRD components here instead of letting them wedge the session.
+    if [[ -n "${PRD_PROPOSED:-}" && -s "${PRD_PROPOSED}/manifest.jsonl" ]]; then
+        print -P "%F{magenta}[PRD-PROTECT]%f ${$(wc -l < "${PRD_PROPOSED}/manifest.jsonl")// /} spec proposal(s) captured in ${PRD_PROPOSED} — review them; apply approved ones by hand, then run 'prd --accept-prd-changes'."
+    fi
     restore_critical_files
 
     # Critical protection: If tasks.json was removed, is empty, or is invalid JSON, restore it
@@ -7567,7 +8281,7 @@ fi
 # Print current scope configuration
 print -P "%F{cyan}[CONFIG]%f Scope: %F{yellow}$SCOPE%f (Default: subtask)"
 [[ $BREAKDOWN_AGENT != "$AGENT" ]] && print -P "%F{cyan}[CONFIG]%f Breakdown agent: %F{yellow}$BREAKDOWN_AGENT%f"
-[[ "$PRD_TMUX_PANES_ON" == "true" ]] && print -P "%F{cyan}[CONFIG]%f tmux agent panes: %F{yellow}on%f (window $PRD_TMUX_WIN; disable with --no-tmux-panes)"
+[[ "$PRD_TMUX_PANES_ON" == "true" ]] && print -P "%F{cyan}[CONFIG]%f tmux agent panes: %F{yellow}on%f (window $PRD_TMUX_WIN, ${PRD_TMUX_SPLIT} split; disable with --no-tmux-panes)"
 print -P "%F{cyan}[CONFIG]%f Planning agent (glm-5.2): %F{yellow}$AGENT%f"
 print -P "%F{cyan}[CONFIG]%f Implementation agent (turbo): %F{yellow}$IMPL_AGENT%f"
 if [[ "$PARALLEL_RESEARCH" == "true" ]]; then
@@ -7593,6 +8307,7 @@ if [[ "$MATTERMOST_WEBHOOK_URL" =~ '^https?://' ]]; then
 else
     print -P "%F{cyan}[CONFIG]%f Escalations: ESCALATION.md only (MATTERMOST_WEBHOOK_URL not set)"
 fi
+[[ "$SUPERVISOR_ESCALATE_CHAT" == "true" ]] && print -P "%F{cyan}[CONFIG]%f Escalation chat: %F{green}on%f (interactive pi on the supervisor's own session, one tmux window per escalation; disable: --no-escalate-chat)"
 [[ "$SKIP_BUG_FINDING" == "true" ]] && print -P "%F{cyan}[CONFIG]%f Bug finding: %F{yellow}skipped%f" || print -P "%F{cyan}[CONFIG]%f Bug finder agent: %F{yellow}$BUG_FINDER_AGENT%f"
 if [[ "$FOCUS_ONLY" == "true" ]]; then
     print -P "%F{cyan}[CONFIG]%f Prefix closure: %F{yellow}SKIPPED (--focus-only)%f — jumping to start, prior non-terminal items left as-is"
@@ -8273,6 +8988,9 @@ Output your JSON verdict now.'
             PLAN_DIR="$CURRENT_BUGFIX_SESSION" \
             PARALLEL_RESEARCH="$PARALLEL_RESEARCH" \
             RESEARCH_DEPTH="$RESEARCH_DEPTH" \
+            SUPERVISOR_SUMMARY_EAGER="$SUPERVISOR_SUMMARY_EAGER" \
+            SUPERVISOR_SUMMARY_AGENT="$SUPERVISOR_SUMMARY_AGENT" \
+            SUPERVISOR_SUMMARY_TIMEOUT="$SUPERVISOR_SUMMARY_TIMEOUT" \
             "$0"
 
             # Check if bugfix pipeline succeeded
