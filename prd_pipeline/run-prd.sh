@@ -8390,18 +8390,37 @@ await_inflight_commit() {
     [[ -z "$COMMIT_BG_PID" ]] && return 0
     if kill -0 "$COMMIT_BG_PID" 2>/dev/null; then
         print -P "%F{blue}[GIT]%f Waiting for in-flight background commit (PID $COMMIT_BG_PID) to finish..."
-        wait "$COMMIT_BG_PID" 2>/dev/null
-        local rc=$?
-        if [[ $rc -eq 0 ]]; then
+        # NEVER bare-`wait` on COMMIT_BG_PID: zsh's wait can hang forever on a
+        # background pid that already exited and was reaped during a long gap
+        # between launch_commit_async and this call (observed 2026-11-24:
+        # orchestrator wedged in wait_woken with zero children, zsh 5.9.2;
+        # the commit itself had landed). Poll pid liveness with a bounded
+        # budget, then judge success by git evidence — HEAD advanced past the
+        # pre-launch COMMIT_BG_BASE — not an exit code we may never collect.
+        local _aw=0
+        while kill -0 "$COMMIT_BG_PID" 2>/dev/null; do
+            if (( ++_aw > ${COMMIT_AWAIT_MAX:-3600} )); then
+                print -P "%F{red}[GIT]%f Background commit (PID $COMMIT_BG_PID) still alive after ${COMMIT_AWAIT_MAX:-3600}s; proceeding anyway. Log tail:"
+                [[ -f "$COMMIT_BG_LOG" ]] && tail -n 20 "$COMMIT_BG_LOG" 2>/dev/null
+                break
+            fi
+            sleep 1
+        done
+        local _head
+        _head=$(git rev-parse HEAD 2>/dev/null)
+        if [[ -n "$COMMIT_BG_BASE" && "$_head" != "$COMMIT_BG_BASE" ]]; then
             print -P "%F{green}[GIT]%f Background commit completed (PID $COMMIT_BG_PID)."
+        elif kill -0 "$COMMIT_BG_PID" 2>/dev/null; then
+            :  # timed out while still running; already reported above
         else
-            print -P "%F{red}[GIT]%f Background commit FAILED (PID $COMMIT_BG_PID, exit $rc). Log tail:"
+            print -P "%F{yellow}[GIT]%f Background commit process ended without landing a new commit (PID $COMMIT_BG_PID; nothing staged or commit skipped). Log tail:"
             [[ -f "$COMMIT_BG_LOG" ]] && tail -n 20 "$COMMIT_BG_LOG" 2>/dev/null
         fi
     fi
     COMMIT_BG_PID=""
     [[ -f "$COMMIT_BG_LOG" ]] && rm -f "$COMMIT_BG_LOG"
     COMMIT_BG_LOG=""
+    COMMIT_BG_BASE=""
 }
 
 # Launch stagecoach (with its bounded retry loop) in the background and return
@@ -8415,6 +8434,7 @@ await_inflight_commit() {
 launch_commit_async() {
     await_inflight_commit   # never two stagecoaches at once
     COMMIT_BG_LOG=$(mktemp -t prd-commit.XXXXXX.log 2>/dev/null)
+    COMMIT_BG_BASE=$(git rev-parse HEAD 2>/dev/null)   # success evidence for await_inflight_commit
     ( run_commit_with_retry ) >"$COMMIT_BG_LOG" 2>&1 &
     COMMIT_BG_PID=$!
     print -P "%F{blue}[GIT]%f Commit generation launched in background (PID $COMMIT_BG_PID); proceeding without blocking."
