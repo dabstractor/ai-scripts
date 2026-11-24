@@ -605,6 +605,17 @@ Escalation marks the item Failed \- its work is not persisted. replan and
 rebreakdown do not apply to commit failures; the orchestrator follows any
 other decision with one salvage commit attempt.
 .PP
+A git-hook REJECTION of the deterministic commit (a pre-commit lint/format/
+test gate failing; stagecoach exits 3 \- Rescue \- with the hook's output
+passed through verbatim) is handled before any retry budget is spent: it is
+deterministic, so blind retries are skipped and the IMPLEMENTATION agent is
+re-invoked instead \- resuming the item's own implementation session \- with
+the hook's failure output, exactly as a failed verification would be. The
+orchestrator then re-stages only the paths that commit already carried and
+retries stagecoach, for up to
+.B COMMIT_HOOK_FIX_MAX
+rounds before the supervisor is woken.
+.PP
 The supervisor runs one FRESH pi session per work item (re-invoked for that
 item's retry rounds; the next item gets a new session, and each pipeline run
 uses its own session ids), so a long run no longer accumulates every
@@ -1233,7 +1244,7 @@ dependency does not count. Default
 .B COMMIT_RETRY_MAX
 Attempts for a
 .B stagecoach
-commit that times out. When the budget is exhausted the
+commit that times out or fails transiently. When the budget is exhausted the
 failure supervisor is woken for the current work item \- same per-item session
 and same rules as its other failures \- with the commit log as evidence. It
 diagnoses the systematic commit failure, may repair git state or make the
@@ -1244,6 +1255,21 @@ final salvage commit attempt for whatever is still staged. Default
 .B COMMIT_RETRY_DELAY
 First commit-retry back-off; doubles per attempt, capped at 120. Default
 .BR 10 .
+.TP
+.B COMMIT_HOOK_FIX_MAX
+When a repo git hook (pre-commit lint/format/test gate) REJECTS the
+deterministic commit \- a deterministic failure, not a transient one \- the
+implementation agent is re-invoked with the hook's failure output (resuming
+the item's own implementation session), the commit's staged paths are
+re-staged from the repaired tree, and stagecoach is retried. This bounds
+those fix rounds; when it is exhausted (or the hook still fails), the normal
+exhaustion path applies: fallback plain commit plus the failure supervisor.
+Default
+.BR 3 .
+.TP
+.B COMMIT_FIX_TIMEOUT
+Watchdog for one commit-hook fix-agent run, in seconds. Default
+.BR 3600 .
 .
 .SS Bug-fix runs
 .TP

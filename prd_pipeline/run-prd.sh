@@ -146,6 +146,11 @@ LIMITS  (seconds / counts)
   COMMIT_RETRY_MAX=5     stagecoach retries; exhaustion wakes the failure
                          supervisor (same per-item session);
                          COMMIT_RETRY_DELAY=10 (doubles, max 120)
+  COMMIT_HOOK_FIX_MAX=3  a git-hook rejection of the commit (lint/format gate)
+                         re-invokes the implementation agent with the hook's
+                         output before any retry budget is spent; exhaustion
+                         wakes the failure supervisor;
+                         COMMIT_FIX_TIMEOUT=3600 watchdog per fix run
   BUGFIX_SCOPE=subtask   scope for bug-fix sub-runs
 
 INTERACTIVE PROMPTS
@@ -2110,6 +2115,20 @@ ISSUE_RETRY_MAX="${ISSUE_RETRY_MAX:-3}"
 COMMIT_RETRY_MAX="${COMMIT_RETRY_MAX:-5}"
 COMMIT_RETRY_DELAY="${COMMIT_RETRY_DELAY:-10}"
 
+# Hook-rejection fix rounds. stagecoach exit 3 (Rescue) with a verbose cause
+# line naming a failing repo hook (pre-commit / commit-msg / ...) is NOT a
+# stagecoach or LLM problem and NOT transient: the repo's own quality gate
+# (lint-staged/eslint/prettier/tests) rejected the staged work, and the same
+# findings fail every blind retry. The deterministic commit IS this pipeline's
+# per-item validation, so a hook rejection routes straight back to the
+# implementation agent: run_commit_with_retry re-invokes it (resuming the
+# item's prd-impl-<dirname> session) with the hook's output verbatim, re-stages
+# the commit's paths, and retries. COMMIT_HOOK_FIX_MAX bounds the rounds; on
+# exhaustion the normal path (fallback commit + failure supervisor) takes
+# over. COMMIT_FIX_TIMEOUT is the watchdog for one fix run.
+COMMIT_HOOK_FIX_MAX="${COMMIT_HOOK_FIX_MAX:-3}"
+COMMIT_FIX_TIMEOUT="${COMMIT_FIX_TIMEOUT:-3600}"
+
 # In-flight background-commit tracking. smart_commit stages everything
 # synchronously, then launches stagecoach (via run_commit_with_retry) in the
 # BACKGROUND so the pipeline can proceed to the next item's research/implementation
@@ -2123,6 +2142,16 @@ COMMIT_RETRY_DELAY="${COMMIT_RETRY_DELAY:-10}"
 # exit is never lost.
 COMMIT_BG_PID=""
 COMMIT_BG_LOG=""
+# Hook-failure routing state, set inside the background commit subshell by
+# run_commit_with_retry and read by supervise_commit_failure when the budget
+# is exhausted. COMMIT_HOOK_LAST is the verbose cause line of the most recent
+# hook rejection; the other two describe the fix rounds for the supervisor's
+# failure note. The parent shell never sets these (subshell-local writes), but
+# nested commit subshells inherit them, so run_commit_with_retry clears them
+# at the top of each commit sequence.
+COMMIT_HOOK_LAST=""
+COMMIT_HOOK_FIX_STATE=""
+COMMIT_HOOK_FIX_SESSION=""
 
 # --- PRD Selector Functions (mdsel integration) ---
 
@@ -8041,10 +8070,19 @@ supervise_commit_failure() {
     [[ "$id" =~ \.T([0-9]+) ]] && t=${match[1]}
     [[ "$id" =~ \.S([0-9]+) ]] && s=${match[1]}
 
+    # Hook-failure context gathered by run_commit_with_retry (empty for
+    # non-hook failures): when the repo's own quality gate — not stagecoach's
+    # LLM — rejected the work, say so, and point the supervisor at the
+    # fix-round transcripts.
+    local _hook_ctx=""
+    if [[ -n "${COMMIT_HOOK_FIX_STATE:-}" ]]; then
+        _hook_ctx="${COMMIT_HOOK_FIX_STATE}. "
+        [[ -n "${COMMIT_HOOK_FIX_SESSION:-}" ]] && _hook_ctx+="The fix rounds ran in implementation session ${COMMIT_HOOK_FIX_SESSION}; their transcripts are $dirname/supervisor/commit-fix-round*.log. "
+    fi
     if [[ "$fb_committed" == "true" ]]; then
-        _item_fail_note "$dirname" commit_failed "stagecoach commit generation failed $attempts time(s) (last exit $sc_rc). The fallback plain commit saved the staged work, but the commit process is now failing systematically: diagnose why (stagecoach config/auth/API) so later commits get real messages again." "$COMMIT_BG_LOG"
+        _item_fail_note "$dirname" commit_failed "stagecoach commit generation failed $attempts time(s) (last exit $sc_rc). ${_hook_ctx}The fallback plain commit saved the staged work, but the commit process is now failing systematically: diagnose why (stagecoach config/auth/API) so later commits get real messages again." "$COMMIT_BG_LOG"
     else
-        _item_fail_note "$dirname" commit_failed "stagecoach commit generation failed $attempts time(s) (last exit $sc_rc) AND the fallback plain git commit failed — the staged work for this item is at risk of being orphaned. Salvage it (you may commit it yourself)." "$COMMIT_BG_LOG"
+        _item_fail_note "$dirname" commit_failed "stagecoach commit generation failed $attempts time(s) (last exit $sc_rc) AND the fallback plain git commit failed — the staged work for this item is at risk of being orphaned. ${_hook_ctx}Salvage it (you may commit it yourself)." "$COMMIT_BG_LOG"
     fi
 
     print -P "%F{magenta}[GIT]%f Commit retry budget exhausted — waking the failure supervisor ($SUPERVISOR_AGENT) for $id (same session as this item's other failures)." >&"$PRD_TTY_FD"
@@ -8083,19 +8121,225 @@ supervise_commit_failure() {
     return 1
 }
 
+# Detect a hook-caused rescue in a captured stagecoach attempt: one of the
+# repo's own hooks (pre-commit / prepare-commit-msg / commit-msg / post-commit)
+# exited non-zero or timed out, so stagecoach aborted the commit (Rescue, exit
+# 3) with the staged files safely snapshotted. The hook's lint/format/test
+# output passes through verbatim on stagecoach's stdout/stderr (its hooks
+# runner: "stdout/stderr pass through verbatim — a noisy hook is the user's
+# hook"), but the CAUSE line that NAMES the hook is verbose-only — which is
+# why run_commit_with_retry always passes --verbose.
+# Usage: _commit_hook_failed <capture-log>   (returns 0 iff a hook rejected it)
+_commit_hook_failed() {
+    [[ -n "$1" && -f "$1" ]] || return 1
+    grep -qE 'DEBUG: cause: hook [A-Za-z0-9_-]+ failed' "$1" 2>/dev/null
+}
+
+# Re-stage exactly the paths the in-flight commit already carries, from the
+# (now repaired) working tree. NEVER `git add -A` from the commit subshell:
+# the pipeline may already be implementing the NEXT item, and only the paths
+# already staged for THIS commit belong in its snapshot — a blanket add would
+# sweep the next item's in-flight work into this item's commit. New files the
+# fix agent created deliberately stay unstaged: they ride the next commit.
+_restage_commit_paths() {
+    git diff --cached --name-only -z 2>/dev/null | xargs -0 -r -- git add -- 2>/dev/null
+    return 0
+}
+
+# One hook-rejection fix round: re-invoke the implementation agent WITH THE
+# HOOK'S OWN OUTPUT so it can repair the work the deterministic commit
+# rejected. That commit is this pipeline's real per-item quality gate — a
+# pre-commit rejection (lint, format, coverage, tests) means the item's
+# "Complete" was premature, and the only correct response is to send the
+# findings back to the agent that wrote the code and re-commit, exactly as a
+# failed verification would. Runs inside the background-commit subshell (the
+# same place supervise_commit_failure already runs agents), so commit
+# serialization via await_inflight_commit covers it: the next smart_commit
+# and the EXIT trap wait for the fix rounds to finish.
+#
+# Concurrency: the pipeline may already be researching/implementing the NEXT
+# item while this runs. Safe by construction for the commit itself — the fix
+# agent repairs the working tree and _restage_commit_paths re-stages ONLY the
+# paths this commit already carries, so the next item's in-flight edits
+# cannot be swept into this item's snapshot.
+#
+# Usage: commit_hook_fix_round <capture-log> <round> <max-rounds>
+commit_hook_fix_round() {
+    local log=$1 round=$2 max=$3
+    [[ "$SHUTDOWN_REQUESTED" == "true" ]] && return 1
+    [[ -n "$log" && -f "$log" ]] || return 1
+
+    # Owning item (same resolution as supervise_commit_failure): the item
+    # being executed when the commit was staged; session-level commits
+    # (validation stage, end of run) fall back to the session itself.
+    local id="${CURRENT_PROCESSING_ID:-}" dirname=""
+    if [[ -n "$id" && -d "$SESSION_DIR/${id//./}" ]]; then
+        dirname="$SESSION_DIR/${id//./}"
+    else
+        id="session-level commit"
+        dirname="$SESSION_DIR"
+    fi
+    # Resume the ITEM's implementation session: the agent that wrote the
+    # rejected code already holds its full context there. Session-level
+    # commits get a dedicated fix session.
+    local sid="prd-impl-$(basename "$dirname")"
+    [[ "$id" == "session-level commit" ]] && sid="prd-commitfix-$(basename "$SESSION_DIR")"
+    COMMIT_HOOK_FIX_SESSION="$sid"
+
+    # What the hook said (bounded tail — the findings and the cause line live
+    # at the end of the capture) and what is staged (the repair targets).
+    local hook_out="" staged_list="" n_staged=0
+    hook_out=$(tail -c 48000 "$log" 2>/dev/null)
+    n_staged=$(git diff --cached --name-only 2>/dev/null | wc -l | tr -d ' ')
+    [[ "$n_staged" == <-> ]] || n_staged=0
+    staged_list=$(git diff --cached --name-only 2>/dev/null | sed 's/^/  - /' | head -n 60)
+    (( n_staged > 60 )) && staged_list+=$'\n'"… and $(( n_staged - 60 )) more"
+
+    local prompt="[PIPELINE ORCHESTRATOR — COMMIT QUALITY GATE REJECTED YOUR WORK]
+The pipeline staged your completed work for $id and asked stagecoach to create the
+deterministic quality-gate commit. The repository's git hook REJECTED it — the work is
+NOT done until this commit lands. This is not a transient error: the exact same
+findings will fail every retry until the code itself is fixed.
+
+THE HOOK'S OUTPUT (verbatim, from the rejected commit attempt):
+$hook_out
+
+STAGED FILES THIS COMMIT WILL CARRY ($n_staged):
+$staged_list
+
+YOUR JOB:
+1. Fix every finding the hook reported — in the working tree, in the files listed above.
+2. Verify with the project's own tools: run the same linter/formatter/test commands the
+   hook uses against those files until they pass with ZERO errors and ZERO warnings.
+3. If a finding is a true false positive of the hook's configuration, fix the code so
+   the rule is satisfied anyway when reasonably possible; only if that is genuinely
+   impossible, say so in your result message.
+
+RULES (hard):
+- NEVER disable, bypass, or reconfigure the gate: no edits to .githooks/, husky /
+  lint-staged config, eslint/prettier configs, no skip-hook env tricks, and no
+  suppression comments whose only purpose is to silence a fixable finding.
+- Do NOT run any state-changing git command (add, commit, stash, checkout, restore):
+  the orchestrator re-stages and re-commits when you are done.
+- Do NOT touch anything under plan/, tasks.json, PRD.md, any PRP.md, or any PRD
+  companion doc — pipeline state, human-owned.
+- Change ONLY what the findings require; this is a repair, not a rewrite.
+
+When every finding is fixed and verified, end with exactly {\"result\":\"success\"}.
+If you are genuinely blocked, end with {\"result\":\"issue\",\"message\":\"…\"} and explain."
+
+    print -P "%F{cyan}[GIT]%f Commit-fix round $round/$max for $id — resuming the implementation agent (session $sid) with the hook's findings."
+    # Isolated protect-snapshot for this round: the main pipeline's own
+    # snapshot/enforce pair may be mid-flight for ITS agent, and sharing the
+    # inherited PRD_PROTECT_TMP from this subshell would let the two clobber
+    # each other's baselines.
+    local _keep_tmp="$PRD_PROTECT_TMP" _out="" _rc=1
+    PRD_PROTECT_TMP=""
+    prd_protect_snapshot
+    _out=$(mktemp -t prd-commitfix.XXXXXX 2>/dev/null) || _out=""
+    prd_pane_open "commit-fix $id" "$sid"
+    _agent_guard_begin "commit-fix $id" "$IMPL_AGENT" "$sid" "$_out"
+    if [[ -n "$_out" ]]; then
+        PI_AGENT_TIMEOUT="${COMMIT_FIX_TIMEOUT:-3600}" $IMPL_AGENT --session-id "$sid" -p "$prompt" < /dev/null > "$_out" 2>&1
+    else
+        PI_AGENT_TIMEOUT="${COMMIT_FIX_TIMEOUT:-3600}" $IMPL_AGENT --session-id "$sid" -p "$prompt" < /dev/null
+    fi
+    _rc=$?
+    _agent_guard_end $_rc
+    [[ -n "$PRD_PANE_CUR" ]] && prd_pane_close
+    prd_protect_enforce "commit-fix"
+    # Keep the round's transcript beside the item's other supervisor evidence:
+    # the record of what the agent was told and did (the supervisor reads it if
+    # the fix budget is later exhausted).
+    if [[ -n "$_out" && -s "$_out" && -n "$dirname" ]]; then
+        mkdir -p "$dirname/supervisor" 2>/dev/null
+        cp -f "$_out" "$dirname/supervisor/commit-fix-round$round-$(date +%Y%m%d-%H%M%S).log" 2>/dev/null
+    fi
+    [[ -n "$_out" ]] && rm -f "$_out"
+    [[ -n "$PRD_PROTECT_TMP" ]] && rm -rf "$PRD_PROTECT_TMP"
+    PRD_PROTECT_TMP="$_keep_tmp"
+    if [[ $_rc -ne 0 ]]; then
+        print -P "%F{yellow}[GIT]%f Commit-fix agent exited $_rc — retrying the commit anyway (the hook itself is the arbiter)."
+        return 1
+    fi
+    print -P "%F{cyan}[GIT]%f Commit-fix agent finished — re-staging this commit's paths and retrying stagecoach."
+    return 0
+}
+
 run_commit_with_retry() {
     local n=1
     local delay=$COMMIT_RETRY_DELAY
     local rc
+    # Hook-rejection routing state for this commit sequence (cleared per
+    # sequence: nested commit subshells inherit the enclosing values).
+    COMMIT_HOOK_FIX_STATE=""
+    COMMIT_HOOK_FIX_SESSION=""
+    local hook_rounds=0 hook_line="" hook_exhausted=false _hfix=""
+    # --verbose: the CAUSE line that names a failing repo hook is printed only
+    # under -v (stagecoach appends "DEBUG: cause: hook pre-commit failed: exit
+    # status 1" after the rescue block), while the hook's own output passes
+    # through verbatim either way.
+    local -a sc_args=("$@")
+    (( ${sc_args[(Ie)--verbose]} )) || sc_args+=(--verbose)
+    local alog=""
+    # Fix rounds need a runnable implementation-agent wrapper.
+    local hook_fixable=false
+    (( $+functions[$IMPL_AGENT] || $+commands[$IMPL_AGENT] )) && hook_fixable=true
     while true; do
         [[ "$SHUTDOWN_REQUESTED" == "true" ]] && return 130
-        stagecoach "$@"
-        rc=$?
-        [[ $rc -eq 0 ]] && return 0
-        [[ "$SHUTDOWN_REQUESTED" == "true" ]] && return 130
+        # Capture the attempt (stdout+stderr merged) so a hook rejection can
+        # be detected and its findings handed verbatim to the fix agent; the
+        # capture is echoed through so COMMIT_BG_LOG keeps the full history
+        # exactly as before.
+        alog=$(mktemp -t prd-scattempt.XXXXXX 2>/dev/null) || alog=""
+        if [[ -n "$alog" ]]; then
+            stagecoach "${sc_args[@]}" >"$alog" 2>&1
+            rc=$?
+            cat "$alog"
+        else
+            stagecoach "${sc_args[@]}"
+            rc=$?
+        fi
+        [[ $rc -eq 0 ]] && { [[ -n "$alog" ]] && rm -f "$alog"; return 0; }
+        # Exit 2 = nothing to commit after stagecoach's own auto-stage (clean
+        # tree): the work is already persisted — retrying is pointless.
+        if [[ $rc -eq 2 ]]; then
+            print -P "%F{yellow}[GIT]%f stagecoach: nothing to commit (exit 2)."
+            [[ -n "$alog" ]] && rm -f "$alog"
+            return 0
+        fi
+        [[ "$SHUTDOWN_REQUESTED" == "true" ]] && { [[ -n "$alog" ]] && rm -f "$alog"; return 130; }
 
-        if (( n >= COMMIT_RETRY_MAX )); then
-            print -P "%F{red}[GIT]%f stagecoach failed after $n attempt(s) (last exit $rc)."
+        # HOOK REJECTION — deterministic, never transient. The repo's quality
+        # gate refused the staged work; blind retries hit the identical
+        # findings every time. Route the hook's output back to the
+        # implementation agent (the deterministic commit IS this pipeline's
+        # per-item validation), re-stage, and retry after each repair round.
+        if [[ -n "$alog" ]] && _commit_hook_failed "$alog"; then
+            hook_line=$(grep -E 'DEBUG: cause: hook' "$alog" 2>/dev/null | tail -1)
+            COMMIT_HOOK_LAST="$hook_line"
+            if [[ "$hook_fixable" != true ]] || (( hook_rounds >= COMMIT_HOOK_FIX_MAX )); then
+                hook_exhausted=true
+                if [[ "$hook_fixable" != true ]]; then
+                    COMMIT_HOOK_FIX_STATE="The repo's git hook rejected the commit (${hook_line#DEBUG: cause: }) and no implementation-agent wrapper ($IMPL_AGENT) is available for a fix round"
+                else
+                    COMMIT_HOOK_FIX_STATE="The repo's git hook rejected the commit and $hook_rounds implementation-agent fix round(s) did not make it pass (${hook_line#DEBUG: cause: }) — the work fails its own deterministic quality gate"
+                fi
+                rm -f "$alog"; alog=""
+            else
+                (( hook_rounds++ ))
+                print -P "%F{yellow}[GIT]%f ${hook_line#DEBUG: cause: }: the quality gate rejected the staged work (deterministic — a blind retry cannot fix it). Fix round $hook_rounds/$COMMIT_HOOK_FIX_MAX: re-invoking the implementation agent with the hook's output..."
+                commit_hook_fix_round "$alog" "$hook_rounds" "$COMMIT_HOOK_FIX_MAX"
+                rm -f "$alog"; alog=""
+                _restage_commit_paths
+                continue    # retry stagecoach immediately; the transient budget (n) is untouched
+            fi
+        fi
+        [[ -n "$alog" ]] && { rm -f "$alog"; alog=""; }
+
+        if (( n >= COMMIT_RETRY_MAX )) || [[ "$hook_exhausted" == true ]]; then
+            (( hook_rounds > 0 )) && _hfix=" and $hook_rounds hook-fix round(s)"
+            print -P "%F{red}[GIT]%f stagecoach failed after $n attempt(s)$_hfix (last exit $rc)."
             # Last resort: preserve the staged work with a clearly-labeled commit so
             # the pipeline never orphans a completed item. Amend/reword later.
             local fb_committed=false
