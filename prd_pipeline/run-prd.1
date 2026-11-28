@@ -248,10 +248,20 @@ is
 everything is passed straight to
 .B tsk
 with no file selection.
+A bare
+.B task
+(no
+.I tsk-arguments
+at all) or
+.B task status
+does not use this selection: both render the
+.I combined
+status view described under
+.BR status .
 .IP
 Examples:
 .B run-prd.sh task status
-(progress summary),
+(combined status view),
 .B run-prd.sh task next
 (next actionable item),
 .B run-prd.sh task next-failed \-\-retry
@@ -260,19 +270,33 @@ Examples:
 (set a status by hand).
 .TP
 .BR status " [" \fItsk-arguments\fR ...]
-Exact alias for
+Alias for
 .BR task .
-Note that
-.B run-prd.sh status
-alone runs
+With no arguments — or with the single argument
+.BR status
+— it renders the
+.I combined
+status view: the summary of the session's own
+.BR tasks.json ,
+then the summary of every
+.B bugfix/
+session's
+.BR tasks.json ,
+oldest to newest, each under a header naming its file. Bugfix directories
+that hold a bug report but no
+.B tasks.json
+(an interrupted breakdown) are flagged on stderr. This exists because the
+single-file selection is bugfix-first: without the combined view,
+unfinished main-session work is invisible whenever a bugfix session exists,
+and items get missed. Any other
+.I tsk-arguments
+are passed to
 .B tsk
-with
-.I no
-subcommand; use
-.B run-prd.sh status status
-or
-.B run-prd.sh task status
-for the summary.
+against one chosen file exactly as
+.B task
+does. Exits non-zero if any
+.B tsk
+invocation fails.
 .TP
 .BR help ", " \-h ", " \-\-help
 Print the quick reference and exit 0. No side effects.
@@ -534,6 +558,22 @@ on the supervisor's own session id, so the human can drop in and continue
 the diagnosis conversation after reading the Mattermost ping or
 .BR ESCALATION.md .
 The window outlives the pipeline run.
+.TP
+.BI \-\-escalate\-env= file
+Env file sourced inside an escalation chat window before
+.B pi
+starts (env
+.BR SUPERVISOR_ESCALATE_ENV_FILE ).
+tmux window commands run through a non-interactive shell, so rc-chain exports
+— MCP auth env such as
+.B Z_AI_API_KEY
+— never reach the chat, and every chat fails its MCP startup probe without
+them. The file is sourced only when the environment a new tmux window would
+inherit lacks a
+.B \e${VAR}
+referenced by the MCP config(s); default
+.BR ~/.secrets.sh .
+none, false or off disables (the environment is already prepared).
 .
 .SS Display
 .TP
@@ -748,7 +788,15 @@ is a real http(s) URL (placeholders are ignored). Unless disabled with
 an interactive
 .B pi
 chat on the supervisor's own session opens in a new tmux window so the human
-can continue the diagnosis conversation. Dependents named by the
+can continue the diagnosis conversation. The window sources
+.B SUPERVISOR_ESCALATE_ENV_FILE
+(default
+.BR ~/.secrets.sh )
+first, but only when the environment a new tmux window would inherit lacks a
+.B \e${VAR}
+referenced by the MCP config(s); see
+.BR \-\-escalate\-env .
+Dependents named by the
 supervisor are recorded as real dependencies. The run then continues with
 independent items, or halts if the supervisor or
 .B \-\-halt\-on\-escalate

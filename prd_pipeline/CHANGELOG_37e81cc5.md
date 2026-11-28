@@ -602,6 +602,12 @@ git commit -m "..." &>/dev/null || true
 
 ---
 
+### 16. Agent Shell-Safety Rule for Process Waits (CURRENT)
+
+**Change:** Prompt text only — every shell-running agent prompt (impl `PRP_EXECUTE_PROMPT`, the verify re-prompt, the post-validation `FIX_PROMPT`, the commit-fix re-prompt, `VALIDATION_PROMPT`, `BUG_FINDING_PROMPT`) now carries a SHELL SAFETY rule: never wait on a process with `pgrep`/`pidof` using a pattern that appears in your own command line (the `bash -c` wrapper self-matches and the wait never exits — one real run hung ~50 minutes on this); use the bracket trick (`pgrep -f '[v]alidate\.sh'`) or poll the produced artifact, wrapped in `timeout 300`. No pipeline logic, timeouts, or monitor behavior changed.
+
+---
+
 ## Technical Specifications
 
 ### Environment Variables

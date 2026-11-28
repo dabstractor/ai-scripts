@@ -14,7 +14,8 @@ run-prd.sh - PRD -> task breakdown -> research -> implement -> validate -> bug h
 USAGE
   run-prd.sh [options]             run / resume the pipeline (aliases: prd, prdc)
   run-prd.sh task [tsk args...]    run tsk on the active tasks.json (bugfix first)
-  run-prd.sh status [tsk args...]  same as `task`  (use `task status` for a summary)
+  run-prd.sh status                combined summary: main session + EVERY bugfix
+                                   session (bare `task` / `task status` do the same)
   run-prd.sh -h | --help | help    this reference
   run-prd.sh --manual | man        full manual (man page: every behaviour + caveat)
 
@@ -81,6 +82,12 @@ FAILURE HANDLING  (see the manual: FAILURE SUPERVISOR)
       --no-escalate-chat  escalation: don't open an interactive pi chat on the
                          supervisor's own session in a tmux window (drop-in
                          diagnosis chat)              [SUPERVISOR_ESCALATE_CHAT=true]
+      --escalate-env=FILE env file sourced inside an escalation chat window
+                         before pi (tmux windows run NO rc files, so MCP auth
+                         env like Z_AI_API_KEY never reaches the chat; sourced
+                         ONLY when the inherited tmux env lacks a ${VAR} the
+                         MCP config references). Default ~/.secrets.sh;
+                         none|false|off disables     [SUPERVISOR_ESCALATE_ENV_FILE]
 
 PERFORMANCE / DISPLAY
   -r, --parallel-research
@@ -168,7 +175,7 @@ EXAMPLES
   prd -v                                re-validate (then bug hunt)
   prd --bug-hunt                        only hunt (and fix) bugs
   prd --accept-prd-changes              PRD edit documents finished work
-  prd task status                       progress summary
+  prd task status                       combined summary (main + every bugfix session)
   prd task next-failed --retry          reset next Failed item, then run `prd`
   IMPL_AGENT=pizr FIX_TIMEOUT=21600 prd per-run overrides
 
@@ -269,6 +276,17 @@ if [[ "$1" == "task" ]]; then
         exec tsk "$@"
     fi
 
+    # STATUS VIEW selection: the read-only summary surfaces — bare `prd task`,
+    # bare `prd status` (its alias), and `... status` — render the COMBINED
+    # view below (main session + every bugfix session) instead of one
+    # bugfix-first file. Any other tsk arguments (next, update, next-failed
+    # --retry, ...) address ONE tasks file and keep the selection further down.
+    if (( $# > 1 )) || [[ $# -eq 1 && "$1" != "status" ]]; then
+        PRD_STATUS_VIEW=false
+    else
+        PRD_STATUS_VIEW=true
+    fi
+
     # Configuration
     PLAN_DIR="${PLAN_DIR:-plan}"
 
@@ -290,6 +308,44 @@ if [[ "$1" == "task" ]]; then
     if [[ -z "$SESSION_DIR" ]]; then
         print -P "%F{red}[ERROR]%f No session found in $PLAN_DIR"
         exit 1
+    fi
+
+    # --- Combined status view: main session + EVERY bugfix session ---
+    # WHY: the single-file selection below is bugfix-FIRST. As soon as any
+    # bugfix session exists, `prd status` showed ONLY the latest bugfix tasks,
+    # so unfinished work in the MAIN session (and in older bugfix sessions)
+    # became invisible on the primary interface — items could sit missed for a
+    # long time. The status surfaces now show EVERY tasks file: the main
+    # session first, then each bugfix session, oldest -> newest.
+    if [[ "$PRD_STATUS_VIEW" == "true" ]]; then
+        _st_files=()
+        _st_labels=()
+        _st_rc=0
+        if [[ -f "$SESSION_DIR/tasks.json" ]]; then
+            _st_files+=("$SESSION_DIR/tasks.json")
+            _st_labels+=("main  ${SESSION_DIR:t}")
+        else
+            print -P "%F{yellow}[prd status]%f main session ${SESSION_DIR:t} has no tasks.json" >&2
+        fi
+        for _st_bf in "$SESSION_DIR"/bugfix/[0-9]*_*(N); do
+            [[ -d "$_st_bf" ]] || continue
+            if [[ -f "$_st_bf/tasks.json" ]]; then
+                _st_files+=("$_st_bf/tasks.json")
+                _st_labels+=("bugfix  ${_st_bf:t}")
+            elif [[ -f "$_st_bf/TEST_RESULTS.md" ]]; then
+                print -P "%F{yellow}[prd status]%f bugfix/${_st_bf:t} has a bug report but no tasks.json (interrupted breakdown) — a plain 'prd' run auto-resumes it" >&2
+            fi
+        done
+        if (( ${#_st_files[@]} == 0 )); then
+            print -P "%F{red}[ERROR]%f No tasks.json found in $(basename "$SESSION_DIR") (main or bugfix)"
+            exit 1
+        fi
+        for (( _st_i=1; _st_i<=${#_st_files[@]}; _st_i++ )); do
+            (( _st_i > 1 )) && print ""
+            print -P "%B%F{cyan}[prd status]%f%b %B${_st_labels[$_st_i]}%b  %F{yellow}${_st_files[$_st_i]}%f"
+            tsk -f "${_st_files[$_st_i]}" "$@" || _st_rc=1
+        done
+        exit $_st_rc
     fi
 
     TASKS_FILE=""
@@ -399,6 +455,8 @@ while getopts "s:p:m:t:u:rv-:" opt; do
         no-hang-monitor)  HANG_MONITOR=false ;;
         halt-on-escalate) SUPERVISOR_HALT_ON_ESCALATE=true ;;
         no-escalate-chat) SUPERVISOR_ESCALATE_CHAT=false ;;
+        escalate-env)      SUPERVISOR_ESCALATE_ENV_FILE="${@[$OPTIND]}"; OPTIND=$(( OPTIND + 1 )) ;;
+        escalate-env=*)    SUPERVISOR_ESCALATE_ENV_FILE="${OPTARG#*=}" ;;
         tmux-panes)       PRD_TMUX_PANES=on ;;
         no-tmux-panes)    PRD_TMUX_PANES=off ;;
         tmux-split)       PRD_TMUX_SPLIT="${@[$OPTIND]}"; OPTIND=$(( OPTIND + 1 )) ;;
@@ -510,6 +568,23 @@ SUPERVISOR_HALT_ON_ESCALATE="${SUPERVISOR_HALT_ON_ESCALATE:-false}"
 # context after reading the Mattermost ping / ESCALATION.md. Best-effort (tmux
 # only); the window deliberately outlives the pipeline run.
 SUPERVISOR_ESCALATE_CHAT="${SUPERVISOR_ESCALATE_CHAT:-true}"
+# Env-prep file for escalation chat windows (SUPERVISOR_ESCALATE_ENV_FILE /
+# --escalate-env). tmux new-window commands run through a NON-interactive
+# shell, so the rc chain never executes there — unlike every pipeline agent,
+# which inherits the shell that launched run-prd.sh. Env referenced by MCP
+# auth headers ("Bearer ${Z_AI_API_KEY}" in ~/.pi/agent/mcp.json) then never
+# reaches pi and every chat window fails its MCP startup probe (z.ai's gateway
+# answers its REST error envelope over HTTP 200 and pi reports "this URL does
+# not appear to speak MCP" for web_search/zread). Before a chat opens,
+# _sup_escalate_env_missing() checks the env a NEW tmux window would inherit;
+# the file below is sourced in the window ONLY when a referenced var is
+# actually missing, so an already-prepped environment (tmux
+# set-environment -g, ...) is left untouched. Default ~/.secrets.sh (pure
+# POSIX exports). none|false|off disables sourcing entirely.
+SUPERVISOR_ESCALATE_ENV_FILE="${SUPERVISOR_ESCALATE_ENV_FILE:-$HOME/.secrets.sh}"
+case "${(L)SUPERVISOR_ESCALATE_ENV_FILE}" in
+    none|false|off|0) SUPERVISOR_ESCALATE_ENV_FILE="" ;;
+esac
 # SUPERVISOR MEMORY / HANDOFF (token discipline): the supervisor used to run
 # its whole pipeline session in ONE sticky pi session, so every item's
 # diagnosis piled onto the last and the model burned tokens re-reading its own
@@ -3794,6 +3869,11 @@ $PRD_PROTECTED_PROMPT_TXT
 - Any command that would trigger the pipeline to run again
 - \`tsk\` commands (the orchestrator handles task status)
 
+### SHELL SAFETY - PROCESS WAITS (a real run lost ~50 minutes to this):
+- NEVER wait on a process with \`pgrep\`/\`pidof\` using a pattern that appears in your own command line — your \`bash -c\` wrapper's command line contains that literal string, so \`kill -0\` targets the wrapper itself, always succeeds, and the wait NEVER exits.
+- To poll for a process, use the bracket trick (\`pgrep -f '[v]alidate\.sh'\`) so your own command line cannot match the pattern, or poll the artifact the process produces (log tail, done-flag file).
+- ALWAYS wrap any poll/wait command in \`timeout 300 <cmd>\` so it cannot hang the run.
+
 ### YOUR SCOPE:
 You may ONLY modify files in the \`src/\`, \`tests/\`, \`lib/\`, or other **implementation directories**.
 If you need to create configuration files, create them in the project root (not plan/).
@@ -4200,6 +4280,11 @@ $PRD_PROTECTED_PROMPT_TXT
 - \`.gitignore\` - Never add plan/, PRD.md, or task files to gitignore
 - Source code files - you are validating, not implementing
 
+### SHELL SAFETY - PROCESS WAITS (a real run lost ~50 minutes to this):
+- NEVER wait on a process with \`pgrep\`/\`pidof\` using a pattern that appears in your own command line — your \`bash -c\` wrapper's command line contains that literal string, so \`kill -0\` targets the wrapper itself, always succeeds, and the wait NEVER exits.
+- To poll for a process, use the bracket trick (\`pgrep -f '[v]alidate\.sh'\`) so your own command line cannot match the pattern, or poll the artifact the process produces (log tail, done-flag file).
+- ALWAYS wrap any poll/wait command in \`timeout 300 <cmd>\` so it cannot hang the run.
+
 ### YOUR OUTPUT:
 You write ONLY to \`./validate.sh\`, \`./validation_report.md\`, and \`./validation_result.json\`.
 Nothing else. Do not modify any other files.
@@ -4356,6 +4441,11 @@ $PRD_PROTECTED_PROMPT_TXT
 - Source code files - you are hunting bugs, not fixing them
 
 **NEVER run \`rm\`, \`git rm\`, \`git clean\`, or \`mv\` against PRD.md, any PRP.md, or anything under plan/.** These files are owned by humans and the orchestrator. Deleting them destroys pipeline state. The pipeline auto-restores them, so a deletion will not stick - but do not attempt it.
+
+### SHELL SAFETY - PROCESS WAITS (a real run lost ~50 minutes to this):
+- NEVER wait on a process with \`pgrep\`/\`pidof\` using a pattern that appears in your own command line — your \`bash -c\` wrapper's command line contains that literal string, so \`kill -0\` targets the wrapper itself, always succeeds, and the wait NEVER exits.
+- To poll for a process, use the bracket trick (\`pgrep -f '[v]alidate\.sh'\`) so your own command line cannot match the pattern, or poll the artifact the process produces (log tail, done-flag file).
+- ALWAYS wrap any poll/wait command in \`timeout 300 <cmd>\` so it cannot hang the run.
 
 ### YOUR OUTPUT:
 You write ONLY to \`\$BUG_RESULTS_JSON\` - one valid JSON file matching the schema above,
@@ -6328,6 +6418,39 @@ prd_reexec() {
     exec "$PRD_SELF" "${PRD_ORIG_ARGS[@]}"
 }
 
+# Does the escalation chat window need env prep? Returns 0 (true) when some
+# ${VAR} referenced by the MCP config(s) pi will load (agent-dir mcp.json /
+# mcp-adapter.json, project .pi/mcp.json) is NOT part of the environment a NEW
+# tmux window inherits (server-global + session environment). Returns 1 when
+# everything referenced is already there (or nothing references env vars) —
+# the chat then needs no env file. Best-effort: if tmux cannot be queried,
+# assume something is missing (sourcing an export file is idempotent).
+_sup_escalate_env_missing() {
+    local base="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+    [[ "$base" == \~* ]] && base="$HOME${base#\~}"
+    local -a vars=()
+    local f v tenv sess
+    for f in "$base/mcp.json" "$base/mcp-adapter.json" "$PWD/.pi/mcp.json"; do
+        [[ -f "$f" ]] || continue
+        vars+=(${(f)"$(grep -oE '\$\{[A-Za-z_][A-Za-z0-9_]*\}' "$f" 2>/dev/null | tr -d '${}' | sort -u)"})
+    done
+    vars=("${(@u)vars[@]}")
+    (( ${#vars[@]} )) || return 1
+    if [[ -n "$TMUX" ]]; then
+        tenv="$(tmux show-environment -g 2>/dev/null)"$'\n'"$(tmux show-environment 2>/dev/null)"
+    elif [[ -n "$PRD_TMUX_WIN" ]]; then
+        sess=$(tmux display-message -p -t "$PRD_TMUX_WIN" '#{session_id}' 2>/dev/null)
+        tenv="$(tmux show-environment -g 2>/dev/null)"$'\n'"$(tmux show-environment -t "${sess:-$PRD_TMUX_WIN}" 2>/dev/null)"
+    else
+        return 0
+    fi
+    [[ -z "${tenv//[[:space:]]/}" ]] && return 0
+    for v in "${vars[@]}"; do
+        print -r -- "$tenv" | grep -q "^${v}=" || return 0
+    done
+    return 1
+}
+
 # Best-effort: open an INTERACTIVE pi chat on the supervisor's own session so
 # the human can drop in and continue the diagnosis conversation with full
 # context after reading the Mattermost ping / ESCALATION.md. Reuses the exact
@@ -6339,6 +6462,20 @@ prd_reexec() {
 # human is present in it, which is what makes a spec edit there legitimate —
 # the supervisor is only allowed to edit spec files with that human's explicit
 # authorization, headless attempts are auto-reverted by the enforcement layer.
+# ENV PREP (config: SUPERVISOR_ESCALATE_ENV_FILE / --escalate-env): tmux
+# new-window runs its command through a NON-interactive shell, so the user's
+# rc chain (~/.zshenv -> ~/.config/zsh/.zshrc -> index.zsh -> ~/.secrets.sh)
+# never executes here — unlike every pipeline agent, which inherits the shell
+# that launched run-prd.sh. pi would then start without Z_AI_API_KEY and the
+# MCP servers in ~/.pi/agent/mcp.json (auth headers like "Bearer
+# ${Z_AI_API_KEY}") fail their startup probe: z.ai's gateway answers its REST
+# error envelope (HTTP 200 {"code","msg","success"}) and pi reports "this URL
+# does not appear to speak MCP" for web_search/zread in EVERY escalation chat.
+# Only when _sup_escalate_env_missing() (above) finds the window's inherited
+# env actually lacking a referenced var is the env file sourced here — a
+# prepped environment is never overridden. POSIX syntax on purpose ([ -r ] /
+# .) so any default-shell works; the secret stays in the file, only its path
+# is configured.
 # Silent no-op without tmux or when disabled. Prints the window name on success.
 _sup_open_escalation_chat() {   # <item-id> <escalation-md-path>
     local id=$1 esc=$2
@@ -6361,7 +6498,12 @@ _sup_open_escalation_chat() {   # <item-id> <escalation-md-path>
         print -r -- "$wname"
         return 0
     fi
-    local cmd="printf '%s\\n' '=== PIPELINE SUPERVISOR ESCALATION: $id ===' 'Interactive pi continuing the supervisor session $ssid' 'Full escalation: $esc' 'NOTICE: this chat is unfenced (a human is present). Spec files may be' 'edited ONLY with this humans explicit authorization; afterwards re-hash the' 'baseline with: prd --accept-prd-changes' '' ; cat '$esc' ; exec env -u PRD_PROTECTED -u PRD_PROPOSED -u PRD_PROTECTED_REDIRECT pi --session-id '$ssid'"
+    local envsrc=""
+    if [[ -n "$SUPERVISOR_ESCALATE_ENV_FILE" ]] && _sup_escalate_env_missing; then
+        envsrc="[ -r ${(q)SUPERVISOR_ESCALATE_ENV_FILE} ] && . ${(q)SUPERVISOR_ESCALATE_ENV_FILE} ; "
+        _plog cyan ESCALATE "escalation chat env prep: sourcing $SUPERVISOR_ESCALATE_ENV_FILE (inherited tmux env is missing an MCP \${VAR})"
+    fi
+    local cmd="printf '%s\\n' '=== PIPELINE SUPERVISOR ESCALATION: $id ===' 'Interactive pi continuing the supervisor session $ssid' 'Full escalation: $esc' 'NOTICE: this chat is unfenced (a human is present). Spec files may be' 'edited ONLY with this humans explicit authorization; afterwards re-hash the' 'baseline with: prd --accept-prd-changes' '' ; cat '$esc' ;${envsrc} exec env -u PRD_PROTECTED -u PRD_PROPOSED -u PRD_PROTECTED_REDIRECT pi --session-id '$ssid'"
     tmux new-window -c "$PWD" -n "$wname" "${tflag[@]}" "$cmd" >/dev/null 2>&1 || return 1
     print -r -- "$wname"
     return 0
@@ -7290,7 +7432,7 @@ FEEDBACK_EOF
 
             while (( verify_attempt <= VERIFY_ATTEMPTS )); do
                 verify_out=$(mktemp)
-                verify_prompt="For $(get_scope_name) $id you modified files but did not emit a final result. Run this item's checks now — FOR REAL (do not skip, truncate, or approximate them); taking many minutes is expected and fine. While any long check runs, keep the pipeline informed by appending one line to $verify_markers when it starts and one when it ends (e.g. echo \"\$(date -Is) running the test suite\" >> $verify_markers). When the checks pass, output exactly: {\"result\":\"success\"}. If something is genuinely wrong, output: {\"result\":\"issue\",\"message\":\"...\"} and explain. Either way, also append a final line 'RESULT success' or 'RESULT issue' to $verify_markers."
+                verify_prompt="For $(get_scope_name) $id you modified files but did not emit a final result. Run this item's checks now — FOR REAL (do not skip, truncate, or approximate them); taking many minutes is expected and fine. While any long check runs, keep the pipeline informed by appending one line to $verify_markers when it starts and one when it ends (e.g. echo \"\$(date -Is) running the test suite\" >> $verify_markers). When the checks pass, output exactly: {\"result\":\"success\"}. If something is genuinely wrong, output: {\"result\":\"issue\",\"message\":\"...\"} and explain. Either way, also append a final line 'RESULT success' or 'RESULT issue' to $verify_markers. Shell safety: never wait on a process with pgrep/pidof using a pattern that appears in your own command line — your bash -c wrapper matches itself and the wait never exits; poll the artifact the process produces (log tail, done-flag file) instead, bracket-escape any pgrep -f pattern (e.g. pgrep -f '[v]alidate\.sh'), and wrap any poll in timeout 300 so it cannot hang the run."
                 [[ -n "$verify_msg" ]] && verify_prompt="$verify_msg
 
 $verify_prompt"
@@ -8224,6 +8366,11 @@ RULES (hard):
 - Do NOT touch anything under plan/, tasks.json, PRD.md, any PRP.md, or any PRD
   companion doc — pipeline state, human-owned.
 - Change ONLY what the findings require; this is a repair, not a rewrite.
+- Never wait on a process with pgrep/pidof using a pattern that appears in your own
+  command line — your bash -c wrapper matches itself and the wait never exits (a real
+  run lost ~50 minutes to exactly this); poll the artifact the process produces (log
+  tail, done-flag file), bracket-escape any pgrep -f pattern, and wrap any wait in a
+  \`timeout 300\` guard so it cannot hang the run.
 
 When every finding is fixed and verified, end with exactly {\"result\":\"success\"}.
 If you are genuinely blocked, end with {\"result\":\"issue\",\"message\":\"…\"} and explain."
@@ -8777,7 +8924,14 @@ if [[ "$MATTERMOST_WEBHOOK_URL" =~ '^https?://' ]]; then
 else
     print -P "%F{cyan}[CONFIG]%f Escalations: ESCALATION.md only (MATTERMOST_WEBHOOK_URL not set)"
 fi
-[[ "$SUPERVISOR_ESCALATE_CHAT" == "true" ]] && print -P "%F{cyan}[CONFIG]%f Escalation chat: %F{green}on%f (interactive pi on the supervisor's own session, one tmux window per escalation; disable: --no-escalate-chat)"
+if [[ "$SUPERVISOR_ESCALATE_CHAT" == "true" ]]; then
+    print -P "%F{cyan}[CONFIG]%f Escalation chat: %F{green}on%f (interactive pi on the supervisor's own session, one tmux window per escalation; disable: --no-escalate-chat)"
+    if [[ -n "$SUPERVISOR_ESCALATE_ENV_FILE" ]]; then
+        print -P "%F{cyan}[CONFIG]%f Escalation chat env prep: %F{yellow}$SUPERVISOR_ESCALATE_ENV_FILE%f (sourced only when the window's inherited env lacks an MCP \${VAR})"
+    else
+        print -P "%F{cyan}[CONFIG]%f Escalation chat env prep: %F{yellow}off%f (SUPERVISOR_ESCALATE_ENV_FILE disabled — env assumed prepped)"
+    fi
+fi
 [[ "$SKIP_BUG_FINDING" == "true" ]] && print -P "%F{cyan}[CONFIG]%f Bug finding: %F{yellow}skipped%f" || print -P "%F{cyan}[CONFIG]%f Bug finder agent: %F{yellow}$BUG_FINDER_AGENT%f"
 if [[ "$FOCUS_ONLY" == "true" ]]; then
     print -P "%F{cyan}[CONFIG]%f Prefix closure: %F{yellow}SKIPPED (--focus-only)%f — jumping to start, prior non-terminal items left as-is"
@@ -9057,7 +9211,9 @@ if [[ -f "validation_report.md" ]]; then
         3. Verify your fixes.
 
         FORBIDDEN: Only edit source files to fix the reported issues. NEVER delete or move PRD.md, any PRP.md, anything under plan/, tasks.json, prd_snapshot.md, or TEST_RESULTS.md - these are pipeline state owned by humans / the orchestrator. The same rule covers every PRD companion doc (READ-ONLY, human-owned, hashed by the pipeline):
-$PRD_PROTECTED_PROMPT_TXT"
+$PRD_PROTECTED_PROMPT_TXT
+
+        SHELL SAFETY (hard rule): never wait on a process with pgrep/pidof using a pattern that appears in your own command line - your bash -c wrapper matches itself and the wait never exits (a real run lost ~50 minutes to exactly this). To poll for a process, use the bracket trick (pgrep -f '[v]alidate\.sh') or poll the artifact it produces (log tail, done-flag file), and wrap the poll in \`timeout 300 <cmd>\` so it cannot hang the run."
 
         # Give the fixer its own generous watchdog budget (FIX_TIMEOUT, default
         # 4h) — same override pattern validation uses. The default PI_AGENT_TIMEOUT
