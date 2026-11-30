@@ -99,6 +99,7 @@ PERFORMANCE / DISPLAY
                          top/bottom so every pane uses the full window width
                          (lines truncate at maximum length); v = side by side
                                                            [PRD_TMUX_SPLIT=h]
+      Ctrl+P (no prefix) opens a side-by-side prd status pane while tmux panes are on.
 
 AGENTS  (single-word wrapper functions from ~/.config/zsh/functions.zsh)
   AGENT=piz              research/PRP writing, task integration, cleanup
@@ -233,13 +234,6 @@ PRD_SELF="${0:A}"
 # after which "explicitly chosen" and "default" are indistinguishable).
 _PRD_USER_PI_TIMEOUT="${PI_AGENT_TIMEOUT-}"
 
-# Sweep stale prompt temp files from prior runs that were hard-killed
-# (SIGTERM/SIGKILL/power loss) before run_with_retry_stdin/run_agent_stdin
-# could clean them up. Normal Ctrl+C hits the graceful-shutdown path which
-# removes its own temp file; this catches the rest. See those helpers for why
-# prompts go through temp-file-backed stdin (MAX_ARG_STRLEN).
-rm -f -- /tmp/prd-prompt.*(N) 2>/dev/null
-
 # --- 1. Environment Handling ---
 unalias() { builtin unalias "$@" 2>/dev/null || true }
 
@@ -372,6 +366,11 @@ if [[ "$1" == "task" ]]; then
     # Run tsk with the correct tasks file
     exec tsk -f "$TASKS_FILE" "$@"
 fi
+
+# Sweep prompt temp files left by hard-killed runs. Do this only on pipeline
+# startup: prd status can run alongside the pipeline and must not remove a
+# prompt that the running pipeline is about to use.
+rm -f -- /tmp/prd-prompt.*(N) 2>/dev/null
 
 # --- 3. Parameter Parsing ---
 SCOPE="${SCOPE:-subtask}"  # Default to task-level
@@ -1023,6 +1022,9 @@ PRD_TMUX_BORDER_SAVED=""      # "" = borders never turned on; "unset" = restore 
 PRD_TMUX_BORDER_WIN=""         # window the saved border state was taken from / applied to
 PRD_TMUX_BORDER_FMT_SET=false  # whether we set pane-border-format (restore/unset)
 PRD_TMUX_MAIN_TITLE_SAVED=""
+PRD_STATUS_TARGET=""
+PRD_STATUS_SPLIT=""
+PRD_STATUS_PREV_SPLIT=""
 PRD_PANE_STATE=""             # file listing currently-open pane ids (shared with subshells)
 PRD_PANE_VIEWER="$HOME/.cache/prd-pipeline/prd-pane-view.py"
 PRD_PANE_CUR=""               # pane id opened by the most recent prd_pane_open
@@ -1399,6 +1401,87 @@ _prd_sync_window() {
     return 0
 }
 
+# Capture exported variables, not the tmux server's (potentially stale) env.
+# Keep values out of tmux options/commands and in our private temp directory.
+_prd_status_snapshot() {
+    local launcher="${PRD_PANE_STATE:h}/status" tmp entry zsh_path env_path interval=10s
+    zsh_path=$(whence -p zsh) && env_path=$(whence -p env) || return 1
+    tmp=$(mktemp "${launcher}.XXXXXX") || return 1
+    if {
+        print -r -- "#!$zsh_path -f"
+        # Use zsh's builtins so the environment values never become process arguments.
+        print -r -- 'for _name in ${(k)parameters[(R)*export*]}; do
+    case $_name in TERM|TMUX|TMUX_PANE) ;; *) typeset +x -- "$_name" ;; esac
+done'
+        print -nr -- 'export --'
+        while IFS= read -r -d '' entry; do
+            # Keep the new terminal's metadata. Status is read-only and must
+            # not be mistaken for a nested pipeline by the recursion guard.
+            case "${entry%%=*}" in TERM|TMUX|TMUX_PANE|PRP_PIPELINE_RUNNING) continue ;; esac
+            printf ' \\\n  %s' "${(q)entry}"
+        done < <("$env_path" -0)
+        print
+        print -r -- "cd -- ${(q)PWD} || exit 1"
+        # Live view: viddy re-runs `status` on a precise $interval tick (the
+        # command costs ~0.1s). -D highlights changes AND deletions (it is
+        # exclusive with -d), -s keeps only changed snapshots in its history,
+        # -b rings the terminal bell on change (tmux flags the window);
+        # status emits no timestamps, so an unchanged tick is an identical
+        # frame. --exec runs the script path as one argv word (no sh -c, so no
+        # aliases either: the `prd` alias is deliberately not used here).
+        # FORCE_COLOR=1: viddy runs the command on a pipe, so tsk (chalk) would
+        # drop its per-status colors; viddy itself renders them fine.
+        # q / Ctrl+C / Ctrl+D quit viddy, which ends this script and closes
+        # the pane. TSTP is ignored so Ctrl+Z cannot strand a suspended viddy
+        # in a pane that has no shell. Without viddy, or if it fails, fall
+        # back to the one-shot summary + any-key close so errors aren't lost.
+        print -r -- 'trap "" TSTP'
+        print -r -- "if command -v viddy >/dev/null && FORCE_COLOR=1 viddy -p -n $interval -D -s -b -x -- ${(q)PRD_SELF} status; then"
+        print -r -- '    exit'
+        print -r -- 'fi'
+        print -r -- "${(q)PRD_SELF} status"
+        print -r -- 'read -sk 1 "?Press any key to close..."'
+    } > "$tmp" && chmod 700 "$tmp" && mv -f -- "$tmp" "$launcher"; then
+        return 0
+    fi
+    rm -f -- "$tmp"
+    return 1
+}
+
+_prd_status_bind() {
+    local target="${PRD_TMUX_PANE:-$PRD_TMUX_WIN}" binding fallback='send-keys C-p'
+    local -a flags
+    target=$(tmux display-message -p -t "$target" '#{pane_id}') || return 1
+    [[ "$target" == %<-> ]] || return 1
+    _prd_status_snapshot || return 1
+    binding=$(tmux list-keys -T root C-p 2>/dev/null)
+    # The root key table is server-wide. Only dispatch to PRD for tagged
+    # panes; elsewhere run any previous binding, or pass Ctrl+P through.
+    if [[ "$binding" != *'#{@prd_status_split}'* ]]; then
+        [[ "$binding" == *' C-p '* ]] && fallback="${binding#* C-p }"
+        [[ "$binding" == 'bind-key -r '* ]] && flags=(-r)
+        tmux bind-key -T root "${flags[@]}" C-p if-shell -F '#{@prd_status_split}' \
+            'run-shell -C "split-window -h #{@prd_status_split}"' "$fallback" || return 1
+    fi
+    PRD_STATUS_TARGET="$target"
+    PRD_STATUS_PREV_SPLIT=$(tmux show-options -pqv -t "$target" @prd_status_split)
+    PRD_STATUS_SPLIT="-t $target ${PRD_PANE_STATE:h}/status"
+    tmux set-option -p -t "$target" @prd_status_split "$PRD_STATUS_SPLIT"
+}
+
+_prd_status_cleanup() {
+    if [[ -n "$PRD_STATUS_SPLIT" && $(tmux show-options -pqv -t "$PRD_STATUS_TARGET" @prd_status_split 2>/dev/null) == "$PRD_STATUS_SPLIT" ]]; then
+        if [[ -n "$PRD_STATUS_PREV_SPLIT" ]]; then
+            tmux set-option -p -t "$PRD_STATUS_TARGET" @prd_status_split "$PRD_STATUS_PREV_SPLIT" 2>/dev/null
+        else
+            tmux set-option -pu -t "$PRD_STATUS_TARGET" @prd_status_split 2>/dev/null
+        fi
+    fi
+    [[ -n "$PRD_PANE_STATE" ]] && rm -f -- "${PRD_PANE_STATE:h}/status"
+    PRD_STATUS_SPLIT=""
+    return 0
+}
+
 # One-time setup. Resolves the auto flag, captures the pipeline pane and its
 # window, and installs the viewer. Called immediately below; safe to fail
 # (feature silently stays off).
@@ -1442,6 +1525,9 @@ prd_pane_init() {
         tmux select-pane -t "$PRD_TMUX_PANE" -T "prd pipeline" 2>/dev/null
     fi
     PRD_TMUX_PANES_ON=true
+    if ! _prd_status_bind 2>/dev/null; then
+        _prd_status_cleanup
+    fi
     return 0
 }
 
@@ -1573,6 +1659,7 @@ prd_pane_open() {
     # pane of our own) keeps targeting the init window. Sync first so the
     # layout/border gate reflects the destination window, pre-split.
     _prd_sync_window
+    [[ -n "$PRD_STATUS_SPLIT" ]] && _prd_status_snapshot 2>/dev/null
     local pane_id target="${PRD_TMUX_PANE:-$PRD_TMUX_WIN}"
     # h (default): split along a HORIZONTAL line — panes stack top/bottom, so
     # every pane gets the full window width and viewer lines truncate at max
@@ -1591,6 +1678,7 @@ prd_pane_open() {
     PRD_PANE_LOG="$logf"
     prd_pane_borders_on
     prd_pane_relayout
+    [[ -n "$PRD_STATUS_SPLIT" ]] && tmux set-option -p -t "$pane_id" @prd_status_split "$PRD_STATUS_SPLIT" 2>/dev/null
     # print -P would eat a literal '%' (pane ids are %N), so escape it
     local _esc="${pane_id//\%/%%}"
     print -P "%F{magenta}[PANE]%f ${label} \u2192 live view in pane %F{yellow}${_esc}%f"
@@ -1626,8 +1714,9 @@ prd_pane_close() {
     return 0
 }
 
-# Close every pane we opened (EXIT trap / forced shutdown). Idempotent.
+# Close the agent panes (EXIT trap / forced shutdown). Idempotent.
 prd_pane_cleanup_all() {
+    _prd_status_cleanup
     [[ -n "$PRD_PANE_STATE" && -f "$PRD_PANE_STATE" ]] || return 0
     local pane_id
     while IFS= read -r pane_id; do
@@ -1645,6 +1734,9 @@ prd_pane_cleanup_all() {
 }
 
 if prd_pane_init; then
+    # Cover startup exits before the main commit-aware traps are installed.
+    trap prd_pane_cleanup_all EXIT
+    trap 'prd_pane_cleanup_all; exit 129' HUP
     if [[ "$PRD_TMUX_SPLIT" == "v" ]]; then
         print -P "%F{cyan}[PANE]%f tmux live agent panes: %F{yellow}on%f (v split — panes open beside the pipeline pane, currently window $PRD_TMUX_WIN — agent panes follow window moves; disable: --no-tmux-panes)"
     else
@@ -2320,8 +2412,10 @@ get_item_prd_selectors() {
 # --- Staged PRD Change Detection ---
 # Check if PRD.md has staged changes and classify them before proceeding
 check_staged_prd_changes() {
-    # Only check if we're in a git repo and PRD exists
-    [[ ! -d ".git" ]] && return 0
+    # Only check if we're in a git repo and PRD exists. (rev-parse, not `-d .git`:
+    # in a git worktree .git is a FILE, so `-d` is false and this guard silently
+    # disabled PRD-change classification in every worktree.)
+    git rev-parse --git-dir &>/dev/null || return 0
     [[ ! -f "$PRD_FILE" ]] && return 0
 
     # Check whether the PRD (or standalone plan) file — OR any protected
@@ -4610,7 +4704,10 @@ get_item_status() {
 _item_status_in_head() {
     local id=$1
     shift
-    [[ ! -d ".git" ]] && return 1
+    # rev-parse, not `-d .git`: in a git worktree .git is a FILE, so `-d` is false
+    # and this returned 1 for EVERY completed item — a false "not in HEAD" that
+    # fired smart_commit (git add -A + commit of in-progress work) on every restart.
+    git rev-parse --git-dir &>/dev/null || return 1
     local head_status
     head_status=$(git show "HEAD:$TASKS_FILE" 2>/dev/null \
         | jq -r --arg iid "$id" '.. | objects | select(.id? == $iid) | .status // empty' 2>/dev/null | head -1)
@@ -5362,6 +5459,110 @@ agent_register() {
             cwd: $cwd, prompt_file: $pf, started: $started, artifacts: $arts,
             args: $ARGS.positional}' --args "$@" > "$dir/$role-$key.json" 2>/dev/null
     return 0
+}
+
+# --- Agent identity: which harness + model REALLY runs ------------------------
+# Agent wrappers (pioa, pizf, ...) are shell functions that hide the harness
+# command several levels down (pioa -> _poai -> _agent_watchdog -> pi), and the
+# model can be overridden at runtime through the environment (PI_MODEL=...).
+# The alias name alone therefore proves nothing about the model in the harness.
+# Before every implementation launch we print two independent [AGENT] facts so
+# they can be compared by eye:
+#   1. _agent_resolve : what the wrapper WOULD run, evaluated in THIS shell
+#   2. _agent_observe : what was ACTUALLY started, read from the live /proc argv
+# A difference between the two is a wrapper/env surprise worth stopping for.
+#
+# _agent_resolve <wrapper> [launch args...]
+# Safe dry-run: the wrapper is invoked in a subshell whose PATH is EMPTY, so no
+# external command can execute; the known harness leaves (pi, pi-bolt, ...) are
+# shadowed by a function that only prints its argv. A wrapper that bottoms out
+# in some other external command fails with "command not found" and we print
+# its definition instead (the live observer still reports the real argv).
+_agent_resolve() {
+    local agent=$1; shift
+    if ! (( $+functions[$agent] )); then
+        local w; w=$(whence -w -- "$agent" 2>/dev/null)
+        print -r -- "UNRESOLVED: '$agent' is not a shell function (${w:-not found}); alias=${aliases[$agent]:-none}"
+        return 1
+    fi
+    local out leafline
+    out=$(
+        path=()                                    # nothing external can run in here
+        local _f
+        for _f in pi pi-bolt claude codex gemini opencode; do
+            functions[$_f]='print -r -- "LEAF $0 ${(j: :)@}"; return 0'
+        done
+        "$agent" "$@" 2>&1
+    )
+    leafline="${(M)${(f)out}:#LEAF[ ]*}"
+    if [[ -n "$leafline" ]]; then
+        local leaf="${leafline#LEAF }"; leaf="${leaf%% *}"
+        local prov model think
+        [[ "$leafline" =~ '--provider ([^ ]+)' ]] && prov=${match[1]}
+        [[ "$leafline" =~ '--model ([^ ]+)' ]] && model=${match[1]}
+        [[ "$leafline" =~ '--thinking ([^ ]+)' ]] && think=${match[1]}
+        print -r -- "$leaf${prov:+ --provider $prov}${model:+ --model $model}${think:+ --thinking $think}"
+        return 0
+    fi
+    print -r -- "UNRESOLVED (leaf not intercepted): $(print -r -- "${functions[$agent]}" | tr '\n' ' ' | tr -s ' ' | cut -c1-220)"
+    return 1
+}
+
+# _agent_announce <label> <wrapper> <session> [registry.json] [launch args...]
+# Print the [AGENT] block for an imminent launch and record the resolved command
+# in the item's agent-registry JSON when a path is given. Never fails the run.
+_agent_announce() {
+    local label=$1 agent=$2 sid=$3 reg=$4; shift 4
+    local cmd
+    cmd=$(_agent_resolve "$agent" --session-id "$sid" "$@") || true
+    print -P "%F{magenta}[AGENT]%f $label -> wrapper %F{yellow}$agent%f, session %F{yellow}$sid%f"
+    print -P "%F{magenta}[AGENT]%f   command: ${cmd//%/%%}"
+    if [[ -n "$reg" && -f "$reg" ]]; then
+        jq --arg c "$cmd" --arg w "$agent" '. + {resolved_cmd: $c, resolved_wrapper: $w}' "$reg" > "$reg.tmp" 2>/dev/null \
+            && command mv -f "$reg.tmp" "$reg"
+    fi
+    return 0
+}
+
+# _agent_observe <session> [registry.json]
+# Disowned background watcher (bounded): find the process actually started with
+# `--session-id <session>` and echo the provider/model/thinking flags from its
+# REAL argv (/proc). Always prints exactly one line, so silence is never
+# mistaken for a confirmation. Budget: PRD_AGENT_OBSERVE_MAX seconds (120).
+_agent_observe() {
+    local sid=$1 reg=$2
+    (
+        local -a pids argv
+        local p t i flags prog max=$(( ${PRD_AGENT_OBSERVE_MAX:-120} * 2 ))
+        if ! (( $+commands[pgrep] )) || ! [[ -d /proc ]]; then
+            print -P "%F{yellow}[AGENT]%f   live: cannot verify (pgrep or /proc unavailable)"
+            exit 0
+        fi
+        for (( t=0; t<max; t++ )); do
+            pids=($(pgrep -f -- "--session-id $sid" 2>/dev/null))
+            for p in "${pids[@]}"; do
+                [[ -r /proc/$p/cmdline ]] || continue
+                argv=("${(@0)$(</proc/$p/cmdline)}") || continue
+                flags=""; prog=""
+                for (( i=1; i<=${#argv}; i++ )); do
+                    case "${argv[$i]}" in
+                        --provider) prog="${argv[$i-1]}"; flags+="--provider ${argv[$i+1]:-?} " ;;
+                        --model)    flags+="--model ${argv[$i+1]:-?} " ;;
+                        --thinking) flags+="--thinking ${argv[$i+1]:-?} " ;;
+                    esac
+                done
+                [[ -n "$flags" ]] || continue      # a pane/viewer process, not the harness
+                print -P "%F{magenta}[AGENT]%f   LIVE pid $p ($prog): ${flags% }"
+                if [[ -n "$reg" && -f "$reg" ]]; then
+                    jq --arg c "$prog ${flags% }" '. + {live_cmd: $c}' "$reg" > "$reg.tmp" 2>/dev/null \
+                        && command mv -f "$reg.tmp" "$reg"
+                fi
+                exit 0
+            done
+            sleep 0.5
+        done
+        print -P "%F{yellow}[AGENT]%f   live: no harness process with --session-id $sid seen within ${PRD_AGENT_OBSERVE_MAX:-120}s"
+    ) &!
 }
 
 # --- Hang monitor -----------------------------------------------------------
@@ -6699,7 +6900,7 @@ Re-create the AFFECTED tasks in $TASKS_FILE, in place, so the work can actually 
 Then reply with a short summary: which items changed and why."
     _plog magenta SUPERVISOR "Asking the breakdown agent ($BREAKDOWN_AGENT) to re-create the tasks affected by $id..."
     PRD_PANE_LABEL="re-breakdown ($id)" PRD_PANE_SESSION="$bsid" \
-        run_with_retry_stdin "$bprompt" $BREAKDOWN_AGENT --thinking xhigh --session-id "$bsid" --system-prompt "$TASK_BREAKDOWN_SYSTEM_PROMPT"
+        run_with_retry_stdin "$bprompt" $BREAKDOWN_AGENT --thinking high --session-id "$bsid" --system-prompt "$TASK_BREAKDOWN_SYSTEM_PROMPT"
     if [[ "$SHUTDOWN_REQUESTED" == "true" ]]; then
         cp -f "$bak" "$TASKS_FILE"
         return 130
@@ -7187,6 +7388,10 @@ $issue_feedback
         agent_register impl "$id" "$impl_agent" "$impl_sid" impl "$PRP_EXECUTE_PROMPT" "$_kick" "${SUP_IMPL_EXTRA_ARGS[@]}"
         setopt pipefail
         prd_pane_open "impl $id" "$impl_sid"
+        # Who is actually implementing: the wrapper resolved to a concrete
+        # harness command (this shell), then the real argv of the live process.
+        _agent_announce "impl $id" "$impl_agent" "$impl_sid" "$SESSION_DIR/agents/impl-${id//./}.json" "${SUP_IMPL_EXTRA_ARGS[@]}" -p "<prompt>"
+        _agent_observe "$impl_sid" "$SESSION_DIR/agents/impl-${id//./}.json"
         # Tag the agent's process tree and watch it for hangs; the wall-clock
         # watchdog (IMPL_TIMEOUT) is only the backstop behind that.
         _agent_guard_begin "impl $id" "$impl_agent" "$impl_sid" "$agent_output_file" "$PRD_GUARD_TAG"
@@ -7440,6 +7645,7 @@ $verify_prompt"
                 prd_protect_snapshot
                 setopt pipefail
                 prd_pane_open "impl $id (verify $verify_attempt/$VERIFY_ATTEMPTS)" "$impl_sid"
+                _agent_announce "impl $id verify $verify_attempt/$VERIFY_ATTEMPTS" "$impl_agent" "$impl_sid" ""
                 _agent_guard_begin "impl $id (verify $verify_attempt/$VERIFY_ATTEMPTS)" "$impl_agent" "$impl_sid" "$verify_out"
                 PI_AGENT_TIMEOUT="${SUP_IMPL_TIMEOUT:-$IMPL_TIMEOUT}" $impl_agent --session-id "$impl_sid" -p "$verify_prompt" < /dev/null 2>&1 | tee "$verify_out" >/dev/null
                 _agent_guard_end $?
@@ -8041,7 +8247,9 @@ PYEOF
 # PRD.md and all PRP.md files are owned by humans / the orchestrator and MUST
 # survive every commit.
 restore_critical_files() {
-    [[ ! -d ".git" ]] && return 0
+    # rev-parse, not `-d .git`: in a git worktree .git is a FILE, so `-d` is false
+    # and this guard silently disabled PRD/PRP deletion protection in every worktree.
+    git rev-parse --git-dir &>/dev/null || return 0
 
     # PRD.md / PRP.md / the active PRD-or-standalone-plan file currently
     # staged for deletion (git add -A already ran).
@@ -8385,6 +8593,7 @@ If you are genuinely blocked, end with {\"result\":\"issue\",\"message\":\"…\"
     prd_protect_snapshot
     _out=$(mktemp -t prd-commitfix.XXXXXX 2>/dev/null) || _out=""
     prd_pane_open "commit-fix $id" "$sid"
+    _agent_announce "commit-fix $id" "$IMPL_AGENT" "$sid" ""
     _agent_guard_begin "commit-fix $id" "$IMPL_AGENT" "$sid" "$_out"
     if [[ -n "$_out" ]]; then
         PI_AGENT_TIMEOUT="${COMMIT_FIX_TIMEOUT:-3600}" $IMPL_AGENT --session-id "$sid" -p "$prompt" < /dev/null > "$_out" 2>&1
@@ -8901,6 +9110,8 @@ print -P "%F{cyan}[CONFIG]%f Scope: %F{yellow}$SCOPE%f (Default: subtask)"
 [[ "$PRD_TMUX_PANES_ON" == "true" ]] && print -P "%F{cyan}[CONFIG]%f tmux agent panes: %F{yellow}on%f (window $PRD_TMUX_WIN, ${PRD_TMUX_SPLIT} split; disable with --no-tmux-panes)"
 print -P "%F{cyan}[CONFIG]%f Planning agent (glm-5.2): %F{yellow}$AGENT%f"
 print -P "%F{cyan}[CONFIG]%f Implementation agent (turbo): %F{yellow}$IMPL_AGENT%f"
+_impl_cmd=$(_agent_resolve "$IMPL_AGENT" --session-id startup -p x)
+print -P "%F{cyan}[CONFIG]%f Implementation agent command: %F{yellow}${_impl_cmd//%/%%}%f"
 if [[ "$PARALLEL_RESEARCH" == "true" ]]; then
     print -P "%F{cyan}[CONFIG]%f Parallel research: %F{green}enabled%f"
 else
@@ -9735,6 +9946,7 @@ if [[ "$SINGLE_SESSION" == "false" && -n "$SESSION_DIR" ]]; then
             # this process — exec does NOT fire the EXIT trap, so without this
             # the commit could be orphaned/SIGHUP'd and the staged work lost.
             await_inflight_commit
+            prd_pane_cleanup_all
 
             # Re-exec to process the new session. Drop our own nesting marker
             # first: it is exported, exec keeps the environment, and the guard

@@ -609,6 +609,23 @@ possible length.
 .B v
 separates panes with a vertical line: panes sit side by side (tmux
 split-window -h, main-vertical layout).
+.TP
+.B Ctrl+P
+With viewer panes enabled, press Ctrl+P (no tmux prefix) in the pipeline
+pane or a viewer pane to open a side-by-side
+.B prd status
+pane. Status runs in the pipeline's working directory with its exported
+project environment, with tsk's per-status colors kept (viddy runs it on a
+pipe, so FORCE_COLOR=1 is set; viddy renders the colors itself). With
+.B viddy
+installed the pane is live: the summary refreshes every 10s with changes
+(deletions included) highlighted and only changed snapshots kept in viddy's
+history (Space enters its time machine, ? its help) and a terminal bell marks
+each change (tmux flags the window); press q, Ctrl+C or
+Ctrl+D to close it. Up/Down/Left/Right (and a mouse wheel that your tmux
+translates into arrows) scroll the view, as do j/k, Ctrl+D/Ctrl+U (half page),
+Ctrl+F/Ctrl+B (page) and g/G (top/bottom); nothing but q, Ctrl+C or Ctrl+D
+closes it. Without viddy, status runs once and any key closes the pane.
 .
 .SS Help
 .TP
