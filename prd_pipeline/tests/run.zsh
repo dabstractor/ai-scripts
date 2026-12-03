@@ -1,0 +1,19 @@
+#!/usr/bin/env zsh
+# Run every test suite of the pipeline (no agents, no network):
+#   1. prd-checks runner tests        (python unittest)
+#   2. check-gate.zsh orchestration   (stubbed agents, real runner, temp git repo)
+#   3. end-to-end smoke               (the REAL run-prd.sh with stub agents; skipped
+#                                      when tsk/mdsel are not installed)
+# Usage: zsh -f tests/run.zsh
+setopt pipefail
+cd "${0:A:h:h}"
+rc=0
+print -r -- "== runner tests (tests/test_prd_checks.py) =="
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_prd_checks 2>&1 | tail -3 || rc=1
+print -r -- "== orchestration tests (tests/check-gate.zsh) =="
+zsh -f tests/check-gate.zsh 2>&1 | grep -E '^(FAIL|check-gate)' || rc=1
+print -r -- "== end-to-end smoke (tests/smoke-e2e.zsh) =="
+zsh -f tests/smoke-e2e.zsh 2>&1 | grep -E '^(ok|FAIL|smoke)' || rc=1
+print -r -- ""
+(( rc == 0 )) && print -r -- "all test suites passed" || print -r -- "TEST SUITES FAILED"
+exit $rc

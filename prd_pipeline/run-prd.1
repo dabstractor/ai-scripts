@@ -139,23 +139,39 @@ check dependencies \(-> research (the
 .B AGENT
 writes
 .IR item /PRP.md)
-\(-> implement (the
+\(-> plan preflight \(-> implement (the
 .B IMPL_AGENT
-executes the PRP) \(-> verify \(-> commit (via
+executes the PRP) \(-> the project's declared checks, run by the
+ORCHESTRATOR after the agent has exited (see
+.BR PROJECT\ CHECKS )
+\(-> verify \(-> commit (via
 .BR stagecoach ,
 in the background).
+The plan preflight is a quick, bounded check of a fresh PRP before any
+implementation: cited files exist, the approach covers the requirements, and
+every acceptance check can fail when the behaviour is wrong. Defects go back
+to the research session for up to
+.B PREFLIGHT_FIX_MAX
+corrections; what cannot be corrected is handed to the implementer as context
+.RB ( PREFLIGHT=false
+disables the preflight).
+.IP
 The verify step is the orchestrator's
 .I check\-in:
 when an implementation changed files but emitted no final
-{"result": ...} verdict, the agent is re\-prompted to run the item's checks
-and report. Check\-ins are patient (see
+{"result": ...} verdict \- or reported an
+.I issue
+although the declared checks pass \- the agent is re\-prompted to confirm.
+When the project declares no checks, the check\-in asks the agent to run the
+item's own checks instead. Check\-ins are patient (see
 .BR VERIFY_GRACE " and " VERIFY_ATTEMPTS ):
 the verdict is accepted from the stdout capture, the agent's session file,
 or the progress\-marker log, and an attempt only dies after total silence \(em
 long check runs on slow machines are normal, not hangs.
 An agent that reports an
 .I issue
-is sent back to research with feedback up to
+that the passing checks could not resolve goes to the failure supervisor;
+without a supervisor it is sent back to research with feedback up to
 .B ISSUE_RETRY_MAX
 times, then the item is marked Failed.
 .IP
@@ -172,8 +188,14 @@ consecutive items cannot be implemented (failure, exhausted issue retries,
 or a failed/missing dependency), or if any item is Failed when the loop ends.
 Validation never runs on top of known failures.
 .TP
-.B 6. Validation + fix
-The
+.B 6. Final check gate, then validation + fix
+Every check deferred from the execution loop (stage
+.BR final ,
+or named in
+.BR CHECK_DEFER )
+runs now against the integrated revision. A required check that fails or
+never ran blocks the release: the run persists its state and exits 1 before
+validation starts. Then the
 .B VALIDATION_AGENT
 writes
 .BR validate.sh ,
@@ -186,9 +208,11 @@ and
 .BR issueCount=0 ,
 the
 .B IMPL_AGENT
-runs as the fixer. The three files are copied into the session directory and
-removed from the working tree (kept in place if the fixer did not finish).
-A final commit follows unless the fixer failed.
+runs as the fixer. If the fixer changed code, the final gate runs again on
+that revision (a blocked gate keeps the validation files in the working tree,
+commits nothing and exits 1). The three files are copied into the session
+directory and removed from the working tree (kept in place if the fixer did
+not finish). A final commit follows unless the fixer failed.
 .TP
 .B 7. Bug hunt
 The
@@ -297,6 +321,25 @@ against one chosen file exactly as
 does. Exits non-zero if any
 .B tsk
 invocation fails.
+.TP
+.BR checks " [" plan " [" subtask |\fR final\fP] \| |\fR report \| |\fR gate\fP]
+The project's declared checks without running the pipeline (see
+.BR PROJECT\ CHECKS ).
+.B checks
+or
+.B "checks plan"
+lists what the configuration resolves to for the subtask stage
+.RB ( "checks plan final" :
+the final gate);
+.B "checks report"
+summarises the latest session's ledger (what ran, what was deferred, what
+remains unverified);
+.B "checks gate"
+runs the final gate on the current tree and writes
+.BI session /checks/ manual\-gate .md
+(needs python3 and
+.B prd\-checks
+next to run-prd.sh).
 .TP
 .BR help ", " \-h ", " \-\-help
 Print the quick reference and exit 0. No side effects.
@@ -652,6 +695,17 @@ which messages the failed implementation agent, its research agent or the
 breakdown agent in their own sessions with their original wrappers. It re-invokes
 an agent from its saved kickoff prompt if the session is gone.
 .PP
+A failed REQUIRED project check does not wake the supervisor directly: the
+same implementation agent first gets up to
+.B CHECK_FIX_MAX
+fix rounds with the check's exact command and output (see
+.BR PROJECT\ CHECKS ).
+The supervisor is woken when those rounds are exhausted, when the agent
+answers that it needs a decision, credential or permission, or when a required
+check could not complete (timeout/cancelled after its retries); the check
+evidence \- command, exit code, output tail, remaining blocker \- is part of
+its briefing and of any escalation.
+.PP
 An exhausted stagecoach commit-retry budget
 .RB ( COMMIT_RETRY_MAX )
 also wakes the supervisor, with the same rules: it re-uses the same per-item
@@ -873,6 +927,169 @@ Because liveness is judged this way, the wall-clock implementation watchdog
 .B IMPL_TIMEOUT
 is only a backstop (default 14400 seconds). When an agent fails, its leftover
 processes are killed instead of being left as orphans.
+.
+.SH PROJECT CHECKS
+The project declares the commands that verify its work in a JSON file (env
+.BR CHECKS_FILE ,
+default
+.BR .prd/checks.json ,
+relative to the project root). Nothing is assumed about the repository: no
+Make, Docker or test framework is sniffed, and a repository without the file
+simply has nothing the pipeline can verify \- which is reported as exactly
+that ("no checks are configured \- nothing was verified by the pipeline"),
+never as a passing test suite, and never as a reason to escalate.
+.PP
+WHY THE ORCHESTRATOR RUNS THEM. The implementing agent is a one-shot session.
+A check it launches in the background (bg_run, &), or a check it is still
+running when it ends its turn, dies with the session; its "I ran the checks"
+or its launch receipt is not evidence. So the pipeline runs every declared
+check ITSELF, after the agent process has exited, with its own lifetime, and
+records one of five outcomes for each:
+.B passed ,
+.B failed ,
+.B timeout ,
+.B cancelled
+or
+.B not_run .
+A failure is an ordinary build/test failure: the SAME agent, in its own
+session, is re-prompted with the exact command, exit code and output tail and
+the checks are re-run, for up to
+.B CHECK_FIX_MAX
+rounds \- no supervisor involved. A timeout or an external kill is an
+interruption, not a code failure: it is retried within
+.B CHECK_RETRY_MAX
+and the work is never quarantined for it. Only when the fix rounds are
+exhausted, or the agent answers that it needs a decision, credential or
+permission it does not have, does the failure supervisor wake \- with the
+exact command, the terminal result and the remaining blocker, which are also
+written into every
+.B ESCALATION.md
+(section "Required check results").
+.SS Configuration file
+.\" keep in sync with prd-checks --help
+.EX
+{
+  "version": 1,
+  "policy": {"timeout": 1800, "retry_max": 1, "kill_after": 30},
+  "checks": [
+    {"name": "typecheck", "command": "npm run typecheck",
+     "stage": "subtask", "required": true, "paths": ["**/*.ts"]},
+    {"name": "lint", "command": "npm run lint", "required": false},
+    {"name": "e2e", "command": "npm run e2e", "stage": "final", "timeout": 3600}
+  ]
+}
+.EE
+.TP
+.B name
+Unique, [A-Za-z0-9_-]+.
+.TP
+.B command
+Shell command (run with
+.B shell \-c
+from the project root; a non-zero exit is a failure, exit 127 included).
+.TP
+.B stage
+.B subtask
+(default): runs after every work item, before any dependent work starts.
+.BR final :
+deferred to the final gate \- this is how a repo opts into deferral, per
+check, without changing the default policy that every required check runs at
+the subtask stage.
+.TP
+.B required
+Default
+.BR true .
+An optional check never blocks; a failure is reported as a warning.
+.TP
+.B timeout
+Seconds per attempt (default
+.BR CHECK_TIMEOUT ;
+.B 0
+disables). On expiry the process group gets SIGTERM, then SIGKILL after
+.B CHECK_KILL_AFTER .
+.TP
+.B retry_max
+Interruptions retried per run (default
+.BR CHECK_RETRY_MAX ).
+A FAILED check is never retried by the runner.
+.TP
+.B paths
+Glob list: at the subtask stage the check only runs when a changed file
+matches (gitignore-style: a pattern without a slash matches at any depth,
+.B **
+crosses directories, a trailing slash is a directory). Omitted: always runs.
+Final gate: ignored (every final check runs).
+.TP
+.B env ", " workdir
+Extra environment for the command; working directory (default
+.BR . ).
+.PP
+An invalid file (bad JSON, duplicate names, a missing command) stops the run
+at startup with the exact error; it is never silently ignored.
+.SS Stages, deferral and the final gate
+.IP \(bu 2
+.B Subtask checks
+run after each item's agent has exited and before the item can be marked
+Complete, so dependents never start on a failing contract. Each run is
+recorded in
+.BI session /checks/ledger.jsonl
+and
+.BI item /checks/ subtask\- time .json
+(what ran, what was deferred, what was not applicable).
+.IP \(bu
+.B Final checks
+.RB ( "stage": "final" )
+are recorded as
+.I deferred
+at the subtask stage and run once at the final gate, against the integrated
+revision. Opt in per check in the file, or for a single run with
+.B CHECK_DEFER= name , name
+(defers otherwise-subtask checks for that run only; the default policy is
+unchanged).
+.IP \(bu
+The
+.B final gate
+also re-runs every check the ledger records as deferred, and lists what
+remains
+.I unverified
+(required checks whose latest record is not a pass). It runs before the
+validation stage (and again after the fixer if it changed code);
+.B "prd checks gate"
+runs it by hand at any time. A required check that fails or never ran blocks
+the release: exit 1, state persisted, nothing released on top of it.
+.IP \(bu
+.B "prd checks"
+.RB ( "prd checks plan" ", " "prd checks report" ", " "prd checks gate" )
+shows the resolved configuration for a stage, the session's ledger (ran /
+deferred / unverified), or runs the gate, without running the pipeline.
+.SS The fix loop
+When a required subtask check fails, the item's own implementation session is
+resumed with a
+.RB "REQUIRED CHECK FAILED"
+briefing: the exact command, the exit code, the attempts and the output tail
+of every failed check, the rules (never disable, skip or weaken a check; no
+git state changes; nothing under plan/), and the instruction to run the same
+commands in the foreground with an adequate tool timeout. After the agent
+returns, the checks run again (all of them, so a fix cannot break a
+neighbouring check silently). The loop ends on the first clean run. It also
+ends early when the agent answers with an
+.I issue
+\- a decision, credential or permission it lacks \- which goes to the
+supervisor immediately instead of spending the remaining rounds.
+.SS Interrupted checks
+A check that exceeds its timeout, or is killed from outside, is recorded as
+.B timeout
+or
+.B cancelled
+and retried up to its budget; the item's work stays in the tree. If it still
+did not complete, the item is
+.I unverified
+(not failed): with a supervisor the item is handed to it as
+.RB " check\_interrupted "
+with the evidence; without one the item is marked Failed. Ctrl+C while a
+check runs cancels it (the whole process group is killed, no orphan is left
+behind), the item rolls back to Planned and the run exits 130 \- the same as
+for an interrupted agent.
 .
 .SH SESSIONS
 A session is one pass of the pipeline over one version of the PRD:
@@ -1349,6 +1566,69 @@ Default
 Watchdog for one commit-hook fix-agent run, in seconds. Default
 .BR 3600 .
 .
+.SS Project checks
+.TP
+.B CHECKS_FILE
+The project's check configuration (see
+.BR PROJECT\ CHECKS ).
+Default
+.BR .prd/checks.json .
+An absent file means: nothing is verified by the pipeline.
+.TP
+.B CHECK_TIMEOUT
+Default seconds per check attempt. Default
+.BR 1800 ;
+.B 0
+disables the timeout. A check's own
+.B timeout
+wins.
+.TP
+.B CHECK_RETRY_MAX
+Interruptions (timeout, external kill) retried per check run. Default
+.BR 1 .
+.TP
+.B CHECK_KILL_AFTER
+Grace between SIGTERM and SIGKILL for a timed-out or cancelled check. Default
+.BR 30 .
+.TP
+.B CHECK_FIX_MAX
+Fix rounds by the same implementation agent after a required check failed,
+before the failure supervisor is woken. Default
+.BR 3 ;
+.B 0
+goes to the supervisor at once.
+.TP
+.B CHECK_DEFER
+Comma-separated names of subtask checks to defer to the final gate for THIS
+run (recorded as deferred with reason
+.BR policy ).
+Default empty: nothing is deferred beyond the file's own
+.B final
+stages.
+.TP
+.B CHECK_SHELL
+Shell used for check commands. Default
+.B /bin/bash
+when present, else
+.BR /bin/sh .
+.TP
+.B PREFLIGHT
+.B false
+disables the plan preflight (every fresh PRP is otherwise checked once, by
+content hash). The preflight runs inside the background research phase, right
+after the research agent writes the PRP and before the item is marked Ready;
+the main path only runs it itself when no chain preflighted the PRP. Default
+.BR true .
+.TP
+.B PREFLIGHT_FIX_MAX
+Correction rounds sent back to the research session per plan. Default
+.BR 2 .
+.TP
+.B PREFLIGHT_TIMEOUT
+Watchdog for one preflight agent call. Default
+.BR 600 .
+An unavailable preflight is a warning, never a failure.
+.
 .SS Bug-fix runs
 .TP
 .B BUGFIX_SCOPE
@@ -1406,6 +1686,38 @@ and
 .B prd\-sv
 Supervisor toolbox, next to run-prd.sh (needs python3). Without it the hang
 monitor is disabled.
+.TP
+.B prd\-checks ", " check\-gate.zsh
+The check runner (python3, standard library only) and the orchestrator's
+gate, fix-loop, final-gate and preflight glue, next to run-prd.sh. Required
+as soon as
+.B CHECKS_FILE
+exists; the run refuses to start without them rather than skip required
+checks.
+.TP
+.B .prd/checks.json
+The project's declared checks (see
+.BR PROJECT\ CHECKS ).
+.TP
+.BI session /checks/ledger.jsonl
+One record per check outcome, per item and per gate run: the record of what
+ran, what was deferred and what remains unverified.
+.BI session /checks/ final\-gate\- label \- time .md
+is the human summary of a final gate;
+.BI session /checks/ logs/
+holds each attempt's output (last 64 KB).
+.TP
+.BI item /checks/
+The item's subtask check results; the fix loop re-runs write a new file each
+time. Also the evidence file
+.BI item /supervisor/ checks\- time .md
+handed to the supervisor and into
+.B ESCALATION.md
+when required checks kept failing.
+.TP
+.BI item /.preflight.sha ", " item /supervisor/preflight\-defects.md
+Content hash of the PRP the preflight last accepted, and the plan defects it
+could not get corrected (handed to the implementer as context).
 .TP
 .BI refs/prd\-quarantine/ session / item\-time
 Partial work of failed attempts (see FAILURE SUPERVISOR).
@@ -1678,6 +1990,31 @@ runs with default settings and no
 The supervisor runs read-only commands and messages agents, but it is still an
 agent with tools; the orchestrator reverts any change it makes to tasks.json
 and enforces the PRP-amendment size limit. It does not sandbox other files.
+.IP \(bu
+"No checks are configured" is not a pass: the pipeline then has no evidence
+beyond the agent's own verdict and the commit hooks. Declare the project's
+real gates in
+.B CHECKS_FILE
+to get them recorded, retried when interrupted, and deferred when expensive.
+.
+.IP \(bu
+Deferred checks only run at the final gate. A run that never reaches it
+.RB ( \-\-bug\-hunt ,
+a HALT after a failed item, Ctrl+C) leaves them recorded as deferred and
+.I unverified
+in the ledger; the next gate run
+.RB ( "prd checks gate" ,
+or any full run) closes that. Bug-fix sub-runs keep their own ledger under
+.BR bugfix/ NNN_hash /checks/ .
+.
+.IP \(bu
+The check commands run with the pipeline's environment, in the project root,
+as
+.BR "shell \-c command" .
+Anything a check needs (CI=1, a database URL) must be declared in the
+check's
+.B env
+or already be in the environment; the runner adds nothing.
 .
 .SH SEE ALSO
 .BR tsk (1),

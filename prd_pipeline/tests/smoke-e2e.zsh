@@ -1,0 +1,210 @@
+#!/usr/bin/env zsh
+# End-to-end smoke test of run-prd.sh's project checks with stub agents.
+#
+# Runs the REAL pipeline (breakdown -> research -> preflight -> implementation
+# -> orchestrator-owned checks -> commit -> final gate -> validation) in a
+# temporary git repo whose "agents" are shell functions injected through a fake
+# HOME (~/.config/zsh/functions.zsh is sourced by the script). Needs tsk, mdsel,
+# jq, python3 and git; skips otherwise. Run with: zsh -f tests/smoke-e2e.zsh
+setopt pipefail
+for c in tsk mdsel jq python3 git; do
+    (( $+commands[$c] )) || { print -r -- "smoke-e2e: skipped ($c not installed)"; exit 0; }
+done
+repo=${0:A:h:h}
+root=$(mktemp -d -t prd-smoke.XXXXXX)
+trap 'rm -rf "$root"' EXIT
+fail() { print -r -- "FAIL: $*"; print -r -- "--- agent calls ---"; head -30 "$SMOKE_LOG" 2>/dev/null
+        print -r -- "--- pipeline log (tail) ---"; grep -v '^\s*$' "$root/log/${STUB_IMPL_MODE:-broken}.log" 2>/dev/null | grep -v 'CONFIG\|RETRY\|^exit_status' | tail -40 | cut -c1-180; exit 1; }
+ok()   { print -r -- "ok:   $*"; }
+
+# --- fake HOME: the wrappers the pipeline will call --------------------------
+mkdir -p "$root/home/.config/zsh" "$root/project/.prd" "$root/log"
+cat > "$root/home/.config/zsh/functions.zsh" <<'STUBS'
+# Stub wrappers for the smoke run: no model, no network; each writes what the
+# pipeline expects and records that it was called.
+SMOKE_LOG=${SMOKE_LOG:-/tmp/prd-smoke-log}
+_stub_item() { print -r -- "$1" | grep -oE 'P[0-9]+(\.M[0-9]+)?(\.T[0-9]+)?(\.S[0-9]+)?' | head -1; }
+# _agent_resolve probes every wrapper with an empty PATH (path=()) to display
+# its leaf command: answer the probe without side effects.
+_stub_probe() { (( ${#path} == 0 )) && { print -r -- "stub leaf: $1"; return 0; }; return 1; }
+stub_breakdown() {
+    _stub_probe stub_breakdown && return 0
+    cat > /dev/null
+    cat > tasks.json <<'J'
+{"backlog":[{"type":"Phase","id":"P1","title":"Phase 1","status":"Planned","description":"Smoke phase.","milestones":[{"type":"Milestone","id":"P1.M1","title":"M1","status":"Planned","description":"Smoke milestone.","tasks":[{"type":"Task","id":"P1.M1.T1","title":"T1","status":"Planned","description":"Smoke task.","prd_selectors":[],"subtasks":[{"type":"Subtask","id":"P1.M1.T1.S1","title":"Add feature A","status":"Planned","story_points":1,"dependencies":[],"description":"Create src/app.txt containing the word feature."},{"type":"Subtask","id":"P1.M1.T1.S2","title":"Feature B depends on A","status":"Planned","story_points":1,"dependencies":["P1.M1.T1.S1"],"description":"Create src/b.txt containing the word beta."}]}]}]}]}
+J
+    print -r -- '{"result":"success"}'
+}
+stub_research() {
+    _stub_probe stub_research && return 0
+    local -a args=("$@"); local text; text=$(cat)
+    if print -r -- "$text" | grep -q 'Create a PRP for'; then
+        # Main path: "... Store it at <dir>/PRP.md."; background chain: "PRP file: <dir>/PRP.md."
+        local dir=$(print -r -- "$text" | grep -oE '(Store it at|PRP file:) [^ ]+/PRP[.]md' | sed -E 's/^(Store it at|PRP file:) //; s#/PRP[.]md$##' | head -1)
+        [[ -n "$dir" ]] || { print -r -- '{"result":"issue","message":"no PRP path in prompt"}'; return 0; }
+        mkdir -p "$dir"; print -r -- "# PRP (stub)" > "$dir/PRP.md"
+        print -r -- '{"result":"success"}'
+    elif print -r -- "$text" | grep -q 'Delete the validation artifacts'; then
+        rm -f ./validate.sh ./validation_report.md ./validation_result.json; print -r -- '{"result":"success"}'
+    else
+        print -r -- '{"result":"success"}'
+    fi
+}
+stub_preflight() {
+    _stub_probe stub_preflight && return 0
+    local text; text=$(cat 2>/dev/null)
+    local vf=$(print -r -- "$text" | sed -n 's/^Write your verdict as JSON to exactly this file: //p')
+    [[ -n "$vf" ]] && print -r -- '{"result":"ok"}' > "$vf"
+    print -r -- "preflight" >> "$SMOKE_LOG"
+    print -r -- '{"result":"ok"}'
+}
+stub_impl() {
+    _stub_probe stub_impl && return 0
+    local p="" sid=""; while (( $# )); do case $1 in -p) p=$2; shift;; --session-id) sid=$2; shift;; esac; shift; done
+    local item=$(_stub_item "$p"); mkdir -p src
+    print -r -- "impl $item ${p[1,40]}" >> "$SMOKE_LOG"
+    if print -r -- "$p" | grep -q 'Confirm now that the work'; then
+        print -r -- "confirm $item" >> "$SMOKE_LOG"; print -r -- '{"result":"success"}'; return 0
+    fi
+    if print -r -- "$p" | grep -q 'REQUIRED CHECK FAILED'; then
+        print -r -- "fix $item" >> "$SMOKE_LOG"
+        print -r -- "$p" | grep -m1 -E 'command: ' >> "$SMOKE_LOG"   # what the agent was told
+        [[ "$STUB_IMPL_MODE" == blocked ]] && { print -r -- '{"result":"issue","message":"needs the STAGING_DB_URL credential to run the suite"}'; return 0; }
+        print -r -- beta > src/b.txt; print -r -- '{"result":"success"}'; return 0
+    fi
+    case $item in
+        *S1) print -r -- feature > src/app.txt
+             [[ "$STUB_IMPL_MODE" == issue-confirm ]] && { print -r -- '{"result":"issue","message":"the typecheck is still running in the background (bg_run); I cannot wait for it in this session"}'; return 0; } ;;
+        *S2) if [[ "$STUB_IMPL_MODE" == broken || "$STUB_IMPL_MODE" == blocked ]]; then print -r -- BEAT > src/b.txt; else print -r -- beta > src/b.txt; fi ;;
+    esac
+    print -r -- '{"result":"success"}'
+}
+stub_val() {   # validation agent (writes the clean verdict the pipeline reads)
+    _stub_probe stub_val && return 0
+    cat > /dev/null
+    print -r -- '{"hasIssues": false, "issueCount": 0}' > validation_result.json
+    print -r -- "# Validation report (stub)" > validation_report.md
+    print -r -- '{"result":"success"}'
+}
+stub_supervisor() {   # stand-in for the failure supervisor: records every wake-up
+    _stub_probe stub_supervisor && return 0
+    cat > /dev/null
+    print -r -- "SUPERVISOR WOKEN: $*" >> "$SMOKE_LOG"
+    print -r -- '{"result":"success","message":"stub supervisor wrote no decision file"}'; return 0; }
+stagecoach() { git commit -q -m "prd smoke: $(git diff --cached --name-only | head -3 | tr '\n' ' ')"; return 0; }
+STUBS
+zsh -n "$root/home/.config/zsh/functions.zsh" || fail 'stub file does not parse'
+
+# --- the projects -------------------------------------------------------------
+make_project() {
+    mkdir -p "$1/.prd"; cd "$1"
+    git init -q . && git config user.email smoke@t && git config user.name smoke
+    print -r -- "# Smoke PRD" > PRD.md
+    print -r -- "Feature A writes src/app.txt. Feature B writes src/b.txt and depends on A." >> PRD.md
+    print -r -- '{"version":1,"checks":[' > .prd/checks.json
+    print -r -- '{"name":"unit","command":"grep -q feature src/app.txt"},' >> .prd/checks.json
+    print -r -- '{"name":"beta","command":"grep -q beta src/b.txt","paths":["src/b.txt"]},' >> .prd/checks.json
+    print -r -- '{"name":"e2e","command":"test -f src/app.txt -a -f src/b.txt","stage":"final"}]}' >> .prd/checks.json
+    # --skip-bug-finding is the bug-fix sub-run mode: the session dir IS the
+    # PLAN_DIR (a bugfix/ subdir) and must already hold tasks.json.
+    mkdir -p "$1/plan/001_a1b2c3d4/bugfix/001_e5f6a7b8"
+    print -r -- '{"backlog":[{"type":"Phase","id":"P1","title":"Phase 1","status":"Planned","description":"Smoke phase.","milestones":[{"type":"Milestone","id":"P1.M1","title":"M1","status":"Planned","description":"Smoke milestone.","tasks":[{"type":"Task","id":"P1.M1.T1","title":"T1","status":"Planned","description":"Smoke task.","prd_selectors":[],"subtasks":[{"type":"Subtask","id":"P1.M1.T1.S1","title":"Add feature A","status":"Planned","story_points":1,"dependencies":[],"description":"Create src/app.txt containing the word feature."},{"type":"Subtask","id":"P1.M1.T1.S2","title":"Feature B depends on A","status":"Planned","story_points":1,"dependencies":["P1.M1.T1.S1"],"description":"Create src/b.txt containing the word beta."}]}]}]}]}' > "$1/plan/001_a1b2c3d4/bugfix/001_e5f6a7b8/tasks.json"
+    git add -A && git commit -qm init
+}
+SESSION=plan/001_a1b2c3d4/bugfix/001_e5f6a7b8
+export SMOKE_LOG="$root/log/agents.log"
+make_project "$root/project"
+
+run_pipeline() {   # <mode> → runs the real script in the current project; log to $root/log/<mode>.log
+    local mode=$1
+    : > "$SMOKE_LOG"
+    print -r -- "project $PWD" >> "$SMOKE_LOG"
+    HOME="$root/home" STUB_IMPL_MODE="$mode" \
+    AGENT=stub_research BREAKDOWN_AGENT=stub_breakdown IMPL_AGENT=stub_impl VALIDATION_AGENT=stub_val \
+    BUG_FINDER_AGENT=stub_val CLASSIFIER_AGENT=stub_val SUPERVISOR_AGENT=stub_supervisor SUPERVISOR_SUMMARY_AGENT=stub_val \
+    PREFLIGHT_AGENT=stub_preflight PLAN_DIR="$SESSION" PARALLEL_RESEARCH=true \
+    zsh -f "$repo/run-prd.sh" --skip-bug-finding --no-tmux-panes > "$root/log/$mode.log" 2>&1
+}
+
+# --- run 1: broken fix + the observed issue-while-check-running failure -------
+# S2 first writes the wrong content (ordinary failure → fix loop, no supervisor);
+# S1 reproduces the bg_run failure: the agent reports "issue" while a check is
+# "running" — the pipeline runs the checks itself and asks it to confirm.
+run_pipeline broken
+rc=$?
+log=$(cat "$root/log/broken.log")
+(( rc == 0 )) || { print -r -- "$log" | tail -40; fail "pipeline exit $rc (expected 0)"; }
+ok "pipeline completed with exit 0"
+
+# Plan preflight runs inside the background research chain, before the item is
+# marked Ready; the main path then waits for the stamp ("plan preflighted") and
+# does NOT run a second preflight for the same PRP.
+n_ready=$(grep -n 'PRP ready for P1.M1.T1.S2 (.*plan preflighted)' "$root/log/broken.log" | head -1 | cut -d: -f1)
+[[ -n "$n_ready" ]] || fail "background preflight: S2 never reported ready with 'plan preflighted'"
+n_impl=$(grep -n 'AGENT.*impl P1.M1.T1.S2' "$root/log/broken.log" | head -1 | cut -d: -f1)
+[[ -n "$n_impl" ]] || fail "background preflight: no impl launch line for S2"
+(( n_ready < n_impl )) || fail "background preflight: main path reached S2's implementation (line $n_impl) before its preflight settled (line $n_ready)"
+for it in P1.M1.T1.S1 P1.M1.T1.S2; do
+    c=$(grep -c "PREFLIGHT.*$it: the plan looks implementable" "$root/log/broken.log")
+    (( c == 1 )) || fail "preflight ran $c times for $it, expected exactly one pass"
+done
+ok "plan preflight ran once per PRP inside the background chain and settled before implementation"
+grep -q 'SUPERVISOR WOKEN' "$SMOKE_LOG" && fail "the supervisor was woken for routine work"
+ok "the failure supervisor was never woken"
+grep -q '^fix P1.M1.T1.S2$' "$SMOKE_LOG" || fail "no fix round for the broken item"
+ok "ordinary failure went to a fix round of the same agent"
+grep -q 'fix round 1/3' "$root/log/broken.log" || fail "fix round line missing"
+grep -qE '^[[:space:]]*command: grep -q beta src/b[.]txt$' "$SMOKE_LOG" || fail "the fix prompt did not carry the exact command"
+ok "the fix round carried the exact command"
+first_result=$(setopt nonomatch; ls $SESSION/P1M1T1S2/checks/subtask-*.json 2>/dev/null | head -1)
+[[ -n "$first_result" ]] || fail "no per-item check result recorded: $(setopt nonomatch; ls -R $SESSION/P1M1T1S2 2>&1 | head -20)"
+jq -e '.failed == ["beta"]' "$first_result" >/dev/null || fail "the first result for S2 should record beta as failed: $(cat "$first_result" | head -c 600)"
+ok "the failed outcome is recorded (not retried as a pass)"
+ledger=$SESSION/checks/ledger.jsonl
+[[ "$(jq -r 'select(.check=="beta") | .outcome' "$ledger" | tr '\n' ' ')" == "not_run failed passed " ]] || fail "ledger for beta: $(jq -r 'select(.check=="beta") | .outcome' "$ledger" | tr '\n' ' ')"
+ok "ledger: beta not applicable at S1 (path-scoped), failed then passed at S2"
+grep -q 'no checks are configured' "$root/log/broken.log" && fail "checks configured but reported as none"
+grep -q 'deferred to the final gate: e2e' "$root/log/broken.log" || fail "deferral not reported"
+ok "deferral of e2e recorded per item"
+grep -q 'Release:\*\* ok' $SESSION/checks/final-gate-pre-validation.md || fail "final gate not ok: $(head -5 $SESSION/checks/final-gate-pre-validation.md)"
+jq -e '.checks[] | select(.name=="e2e") | .outcome=="passed"' $SESSION/checks/final-gate-pre-validation-*.json >/dev/null || fail "e2e did not run at the final gate"
+jq -e '.checks[] | select(.name=="e2e") | .outcome=="passed"' $SESSION/checks/final-gate-post-fix-*.json >/dev/null 2>&1 && fail "post-fix gate ran although the fixer did not"
+ok "deferred e2e ran at the final gate on the integrated revision and released"
+[[ "$(jq -r '[.. | objects | select(.id? == "P1.M1.T1.S1" or .id? == "P1.M1.T1.S2") | .status] | join(" ")' $SESSION/tasks.json)" == "Complete Complete" ]] || fail "items not Complete: $(jq -r '[.. | objects | select(.id? == "P1.M1.T1.S1" or .id? == "P1.M1.T1.S2") | .status] | join(" ")' $SESSION/tasks.json)"
+git log --oneline | grep -q 'prd smoke' || fail "no commits made"
+ok "both items Complete and committed"
+grep -q 'Fixer will run' "$root/log/broken.log" && fail "the fixer ran after a CLEAN validation verdict"
+ok "a clean validation verdict does not start the fixer"
+
+# --- run 2: the observed failure — the agent reports "issue" while its own
+# background check is "running" (the check died with its session). The pipeline
+# runs the declared checks itself; they pass; ONE confirmation; no supervisor.
+make_project "$root/project2"
+run_pipeline issue-confirm
+rc=$?
+log=$(cat "$root/log/issue-confirm.log")
+(( rc == 0 )) || { print -r -- "$log" | tail -30; fail "issue-confirm: pipeline exit $rc"; }
+grep -q 'SUPERVISOR WOKEN' "$SMOKE_LOG" && fail "issue-confirm: the supervisor was woken"
+[[ "$(grep -c '^confirm P1.M1.T1.S1$' "$SMOKE_LOG")" == 1 ]] || fail "issue-confirm: expected exactly one confirmation re-prompt, got $(grep -c '^confirm ' "$SMOKE_LOG")"
+[[ "$(grep -c '^fix ' "$SMOKE_LOG")" == 0 ]] || fail "issue-confirm: nothing failed, so no fix round"
+ok "'issue' while a check ran: declared checks ran orchestrator-side, one confirmation, item Complete — no supervisor, no fix round"
+grep -q 'The declared checks pass on the current tree' "$root/log/issue-confirm.log" || fail "issue-confirm: no confirmation message"
+[[ "$(jq -r '[.. | objects | select(.id? == "P1.M1.T1.S1" or .id? == "P1.M1.T1.S2") | .status] | join(" ")' $SESSION/tasks.json)" == "Complete Complete" ]] || fail "issue-confirm: items not Complete"
+
+# --- run 3: blocked agent escalates with evidence (no endless fix rounds) ----
+make_project "$root/project3"
+run_pipeline blocked
+rc=$?
+log=$(cat "$root/log/blocked.log")
+(( rc == 1 )) || { print -r -- "$log" | tail -30; fail "blocked agent: expected exit 1 (HALT), got $rc"; }
+grep -q 'SUPERVISOR WOKEN' "$SMOKE_LOG" || { print -r -- "$log" | tail -30; fail "a blocked agent (credential) must reach the supervisor"; }
+ok "blocked agent (needs a credential) reached the supervisor after ONE fix round"
+[[ "$(grep -c '^fix P1.M1.T1.S2$' "$SMOKE_LOG")" == 1 ]] || fail "more than one fix round for a blocked agent"
+esc=$(ls $SESSION/P1M1T1S2/supervisor/ESCALATION.md 2>/dev/null)
+[[ -n "$esc" ]] || { print -r -- "$log" | tail -30; fail "no ESCALATION.md"; }
+grep -q 'command: grep -q beta src/b.txt' "$esc" || fail "escalation lacks the exact command"
+grep -q 'STAGING_DB_URL' "$esc" || fail "escalation lacks the blocker"
+grep -q 'Remaining blocker' "$esc" || fail "escalation lacks the remaining blocker section"
+ok "escalation carries the exact command, terminal result and remaining blocker"
+print -r -- ""
+print -r -- "smoke-e2e: all tests passed"

@@ -16,6 +16,11 @@ USAGE
   run-prd.sh task [tsk args...]    run tsk on the active tasks.json (bugfix first)
   run-prd.sh status                combined summary: main session + EVERY bugfix
                                    session (bare `task` / `task status` do the same)
+  run-prd.sh checks [plan [final] | report | gate]
+                                   the project's declared checks without running
+                                   the pipeline: what a stage resolves to, what ran /
+                                   was deferred / is unverified (session ledger), or
+                                   run the final gate on the current tree
   run-prd.sh -h | --help | help    this reference
   run-prd.sh --manual | man        full manual (man page: every behaviour + caveat)
 
@@ -164,6 +169,29 @@ LIMITS  (seconds / counts)
                          COMMIT_FIX_TIMEOUT=3600 watchdog per fix run
   BUGFIX_SCOPE=subtask   scope for bug-fix sub-runs
 
+PROJECT CHECKS  (run by the ORCHESTRATOR after each agent exits; see the manual)
+  CHECKS_FILE=.prd/checks.json  the repo's declared checks: name, command, stage
+                         (subtask = after every item, before dependents start;
+                         final = deferred to the final gate), required (default
+                         true), timeout, paths (run only when a matching file
+                         changed). No file = nothing is verified by the pipeline
+                         (reported as such, never as a pass, never an escalation).
+  CHECK_TIMEOUT=1800    seconds per attempt (0 = off; a check's own timeout wins)
+  CHECK_RETRY_MAX=1     interruptions (timeout/external kill) retried per run;
+                         a FAILED check is never retried, it goes to the fix loop
+  CHECK_KILL_AFTER=30   SIGTERM -> SIGKILL grace for a timed-out check
+  CHECK_FIX_MAX=3       fix rounds by the SAME agent (exact command + output in
+                         its prompt) before the supervisor is woken; an agent that
+                         needs a decision/credential/permission goes there at once
+  CHECK_DEFER=          comma list of subtask checks to defer to the final gate
+                         for THIS run (opt-in; the default policy defers nothing
+                         beyond the file's own stage=final checks)
+  CHECK_SHELL=          shell for check commands (default bash if present, else sh)
+  PREFLIGHT=true        quick preflight of every fresh PRP, inside the background research phase
+                         (cited files exist, requirements covered, acceptance
+                         checks can fail); defects go back to research
+       PREFLIGHT_FIX_MAX=2   correction rounds    PREFLIGHT_TIMEOUT=600  watchdog
+
 INTERACTIVE PROMPTS
   PRD changed + session incomplete:  1 integrate | 2 finish, then delta | 3 ignore
   Session complete + PRD unchanged:  "Start bug hunt / validation? [Y/n]"
@@ -180,6 +208,8 @@ EXAMPLES
   prd --bug-hunt                        only hunt (and fix) bugs
   prd --accept-prd-changes              PRD edit documents finished work
   prd task status                       combined summary (main + every bugfix session)
+  prd checks                            what the project's checks resolve to
+  prd checks report                     what ran / was deferred / is unverified
   prd task next-failed --retry          reset next Failed item, then run `prd`
   IMPL_AGENT=pizr FIX_TIMEOUT=21600 prd per-run overrides
   IMPL_AGENT='PI_PROVIDER=openai-codex-2 PI_THINKING=low pioa' prd
@@ -193,7 +223,7 @@ usage_hint() {
     print -u2 "Run 'run-prd.sh --help' for every option and environment variable."
 }
 
-if [[ "$1" != task && "$1" != status ]]; then
+if [[ "$1" != task && "$1" != status && "$1" != checks ]]; then
     case "$1" in
         help) set -- --help ;;
         man)  set -- --manual ;;
@@ -369,6 +399,40 @@ if [[ "$1" == "task" ]]; then
 
     # Run tsk with the correct tasks file
     exec tsk -f "$TASKS_FILE" "$@"
+fi
+
+# Handle 'checks' subcommand: prd checks [plan [subtask|final]] | report | gate
+# Inspect (or manually run) the project's declared checks without running the
+# pipeline: `plan` shows what the configuration resolves to for a stage,
+# `report` shows what ran / was deferred / remains unverified in the latest
+# session's ledger, `gate` runs the final gate on the current tree.
+if [[ "$1" == "checks" ]]; then
+    shift
+    CHECKS_FILE="${CHECKS_FILE:-.prd/checks.json}"
+    PLAN_DIR="${PLAN_DIR:-plan}"
+    PRD_CHECKS="${PRD_SELF:h}/prd-checks"
+    if [[ ! -x "$PRD_CHECKS" ]] || ! (( $+commands[python3] )); then
+        print -u2 "prd checks: prd-checks (next to run-prd.sh) and python3 are required"
+        exit 1
+    fi
+    _prd_checks_session() {
+        find "$PLAN_DIR" -maxdepth 1 -type d -name '[0-9]*_*' 2>/dev/null | sort -n | tail -1
+    }
+    case "${1:-plan}" in
+        plan)  stage=subtask; [[ "${2:-}" == final ]] && stage=final
+               exec "$PRD_CHECKS" plan --config "$CHECKS_FILE" --stage "$stage" ;;
+        report) session=$(_prd_checks_session)
+                [[ -n "$session" ]] || { print -u2 "prd checks: no session under $PLAN_DIR"; exit 1; }
+                exec "$PRD_CHECKS" report --ledger "$session/checks/ledger.jsonl" ;;
+        gate)  session=$(_prd_checks_session)
+               [[ -n "$session" ]] || { print -u2 "prd checks: no session under $PLAN_DIR (the ledger lives there)"; exit 1; }
+               mkdir -p "$session/checks/logs"
+               [[ -n "${CHECK_SHELL:-}" ]] && set -- --shell "$CHECK_SHELL"
+               exec "$PRD_CHECKS" gate --config "$CHECKS_FILE" --ledger "$session/checks/ledger.jsonl" \
+                   --result "$session/checks/manual-gate-$(date +%Y%m%d-%H%M%S).json" --logs "$session/checks/logs" \
+                   --summary-md "$session/checks/manual-gate.md" "$@" ;;
+        *)     print -u2 "prd checks: expected plan [subtask|final], report or gate"; exit 1 ;;
+    esac
 fi
 
 # Sweep prompt temp files left by hard-killed runs. Do this only on pipeline
@@ -626,6 +690,58 @@ unset _prd_role
 PRD_BREAKDOWN_THINKING=$(_prd_agent_thinking "$BREAKDOWN_AGENT" xhigh)
 PRD_REBREAKDOWN_THINKING=$(_prd_agent_thinking "$BREAKDOWN_AGENT" high)
 PRD_SUPERVISOR_THINKING=$(_prd_agent_thinking "$SUPERVISOR_AGENT" xhigh)
+
+# --- Project checks (orchestrator-run; manual: PROJECT CHECKS) ----------------
+# Repos declare their checks in CHECKS_FILE (JSON): which commands verify a
+# work item, which are required, and which are expensive enough to defer to the
+# final gate. Nothing is assumed about the repo (no Make/Docker/test framework
+# sniffing); a repo without the file simply has nothing the pipeline can
+# verify, which is reported as exactly that. The ORCHESTRATOR runs the checks
+# itself after the implementing agent has exited (check-gate.zsh): a check
+# launched inside a one-shot agent session dies with the session, an agent's
+# "I ran the checks" is not evidence, and a bg_run launch receipt is not a
+# result. Outcomes are tracked distinctly (passed / failed / timeout /
+# cancelled / not_run); a failure goes back to the same agent for up to
+# CHECK_FIX_MAX fix rounds before the supervisor is woken; an interruption is
+# retried within CHECK_RETRY_MAX and never recorded as a code failure.
+CHECKS_FILE="${CHECKS_FILE:-.prd/checks.json}"
+CHECK_TIMEOUT="${CHECK_TIMEOUT:-1800}"          # seconds per attempt (0 = off)
+CHECK_RETRY_MAX="${CHECK_RETRY_MAX:-1}"         # interruptions (timeout/external kill) retried per run
+CHECK_KILL_AFTER="${CHECK_KILL_AFTER:-30}"      # SIGTERM -> SIGKILL grace for a timed-out check
+CHECK_FIX_MAX="${CHECK_FIX_MAX:-3}"             # fix rounds by the SAME agent before the supervisor
+CHECK_DEFER="${CHECK_DEFER:-}"                 # comma list: subtask checks to defer to the final gate for THIS run
+CHECK_SHELL="${CHECK_SHELL:-}"                 # shell for check commands (default: bash if present, else sh)
+for _prd_num in CHECK_TIMEOUT CHECK_RETRY_MAX CHECK_KILL_AFTER CHECK_FIX_MAX; do
+    if [[ "${(P)_prd_num}" != <-> ]]; then
+        case $_prd_num in
+            CHECK_TIMEOUT) _prd_val=1800 ;; CHECK_RETRY_MAX) _prd_val=1 ;;
+            CHECK_KILL_AFTER) _prd_val=30 ;; CHECK_FIX_MAX) _prd_val=3 ;;
+        esac
+        print -P "%F{yellow}[WARN]%f ${_prd_num}=${(P)_prd_num} is not a number — using $_prd_val."
+        typeset -g "$_prd_num=$_prd_val"
+    fi
+done
+unset _prd_num _prd_val
+# Plan preflight: a lightweight check of every fresh PRP before implementation
+# (cited files exist, the approach covers the requirements, acceptance checks
+# can fail). Defects go back to research for up to PREFLIGHT_FIX_MAX rounds.
+PREFLIGHT="${PREFLIGHT:-true}"
+PREFLIGHT_FIX_MAX="${PREFLIGHT_FIX_MAX:-2}"
+PREFLIGHT_TIMEOUT="${PREFLIGHT_TIMEOUT:-600}"
+PRD_CHECKS="${PRD_SELF:h}/prd-checks"
+source "${PRD_SELF:h}/check-gate.zsh" || exit 1
+ITEM_FAIL_CHECKS=""   # evidence file of the last failed required checks (see prd_checks_note)
+if [[ -f "$CHECKS_FILE" ]]; then
+    if [[ ! -x "$PRD_CHECKS" ]] || ! (( $+commands[python3] )); then
+        print -P "%F{red}[ERROR]%f $CHECKS_FILE declares project checks but prd-checks (next to run-prd.sh) or python3 is missing. Install them or remove the file; the pipeline will not run required checks blind."
+        exit 1
+    fi
+    if ! _prd_chk_err=$("$PRD_CHECKS" plan --config "$CHECKS_FILE" --stage final 2>&1 >/dev/null); then
+        print -P "%F{red}[ERROR]%f Invalid check configuration in $CHECKS_FILE:"
+        print -r -- "$_prd_chk_err" | sed 's/^/    /'
+        exit 1
+    fi
+fi
 
 # Set a failed item's partial work aside (a git ref) instead of leaving it in
 # the working tree for every later agent to trip over / accidentally commit.
@@ -3479,7 +3595,7 @@ Transform your research findings into the template sections:
 **Goal Section**: Use research to define specific, measurable Feature Goal and concrete Deliverable based on the work item title and description
 **Context Section**: Populate YAML structure with your research findings - specific URLs, file patterns, gotchas
 **Implementation Tasks**: Create dependency-ordered tasks using information-dense keywords from codebase analysis
-**Validation Gates**: Use project-specific validation commands that you've verified work in this codebase
+**Validation Gates**: Use project-specific validation commands that you've verified work in this codebase. Distinguish two kinds: (a) the pipeline's declared checks ($(prd_checks_plan_text)) — the ORCHESTRATOR runs them itself after the implementing agent exits, so name them as the item's required gates and never promise they will be skipped; (b) the fast, focused checks (lint/typecheck of the changed files, the specific test files) the implementing agent runs itself in the foreground while iterating — list those in the PRP's Validation Loop. Every acceptance criterion needs a check that can FAIL when the behavior is wrong.
 
 ### Step 4: Information Density Standards
 
@@ -3936,6 +4052,7 @@ PRPs enable working code on the first attempt through:
    - **Level 4**: Execute specified validation from PRP
 
    **Each level must pass before proceeding to the next.**
+   Run each check as ONE foreground tool call (never in the background — see BACKGROUND CHECKS below); a check that never returned an exit status has not run.
 
 5. **Completion Verification**
    - Work through the Final Validation Checklist in the PRP
@@ -3979,6 +4096,11 @@ $PRD_PROTECTED_PROMPT_TXT
 - NEVER wait on a process with \`pgrep\`/\`pidof\` using a pattern that appears in your own command line — your \`bash -c\` wrapper's command line contains that literal string, so \`kill -0\` targets the wrapper itself, always succeeds, and the wait NEVER exits.
 - To poll for a process, use the bracket trick (\`pgrep -f '[v]alidate\.sh'\`) so your own command line cannot match the pattern, or poll the artifact the process produces (log tail, done-flag file).
 - ALWAYS wrap any poll/wait command in \`timeout 300 <cmd>\` so it cannot hang the run.
+
+### BACKGROUND CHECKS (a real run lost an hour to this — and killed its own typecheck):
+- NEVER launch a required check with \`bg_run\`, \`&\`, \`nohup\`, \`setsid\` or any other background mechanism and then end your turn. This is a ONE-SHOT session: its background jobs are killed the moment you finish, a launch receipt is NOT a result, and "the check is running" is not a verdict.
+- Run every check in the FOREGROUND as one tool call with a timeout long enough for it (several minutes is normal; use the tool's timeout argument). Only a completed exit status counts.
+- After you exit, THE PIPELINE ITSELF runs the project's declared checks ($(prd_checks_plan_text)) against your tree. Do not report \`issue\` merely because a check of yours is still running; if a declared check fails you will be re-prompted with its exact output. Never disable, skip or weaken a check to make it pass.
 
 ### YOUR SCOPE:
 You may ONLY modify files in the \`src/\`, \`tests/\`, \`lib/\`, or other **implementation directories**.
@@ -4914,9 +5036,20 @@ run_research_supervisor() {
         local coords="${CHAIN_COORDS[$i]}"
         local cp=(${=coords})
         local ph=${cp[1]} ms=${cp[2]} tk=${cp[3]} st=${cp[4]}
+        local research_sid="prd-research-$(basename "$cdir")"
 
-        # Already has a PRP (e.g. resumed) - nothing to research; still becomes contract for next.
+        # Already has a PRP (e.g. resumed) - nothing to research. If no preflight
+        # has settled on it yet (previous run died, or it was edited after its
+        # stamp), preflight it here, off the critical path, before it becomes the
+        # contract for the next item.
         if [[ -f "$cdir/PRP.md" ]]; then
+            if ! prd_preflight_settled "$cdir"; then
+                prd_plan_preflight "$cid" "$cdir" "$(get_item_title $ph $ms $tk $st)" "$(get_item_description $ph $ms $tk $st)" "$research_sid"
+                if [[ $? -eq 130 ]]; then
+                    print -P "%F{yellow}[PARALLEL]%f Preflight interrupted for $cid - leaving it for resume"
+                    return 130
+                fi
+            fi
             prev_id="$cid"; prev_dirname="$cdir"
             continue
         fi
@@ -4957,8 +5090,8 @@ The previous PRP defines what will exist when your item begins implementation.
         local issue_feedback=""
         [[ -f "$cdir/issue_feedback.md" ]] && issue_feedback=$(cat "$cdir/issue_feedback.md")
 
-        # Pin a deterministic session id per item so the retry below resumes THIS item.
-        local research_sid="prd-research-$(basename "$cdir")"
+        # research_sid (set at the top of the iteration) pins a deterministic
+        # session id per item so the retry below resumes THIS item.
         agent_register research "$cid" "$AGENT" "$research_sid" research "$PRP_CREATE_PROMPT" "Create a PRP for $(get_scope_name) $cid of the PRD (background research). PRP file: $cdir/PRP.md. Research files: $cdir/research/. Item title, description and PRD selectors: see $cid in $TASKS_FILE."
         PRD_PANE_LABEL="research $cid" PRD_PANE_SESSION="$research_sid" run_agent_stdin "$PRP_CREATE_PROMPT Create a PRP for $(get_scope_name) $cid of the PRD.
 
@@ -4992,6 +5125,17 @@ $issue_feedback
             print -P "%F{red}[PARALLEL]%f Background research FAILED for $cid - no PRP created"
             exit 1
         fi
+        # Plan preflight runs HERE, off the critical path: its correction rounds
+        # resume this item's research session ($research_sid), and the item is
+        # only marked Ready once the plan is settled, so the next item's
+        # contract is the corrected PRP. The main path's own preflight call is
+        # then a stamped no-op (prd_preflight_settled); if this supervisor dies
+        # mid-preflight the main path runs it serially, as before.
+        prd_plan_preflight "$cid" "$cdir" "$(get_item_title $ph $ms $tk $st)" "$(get_item_description $ph $ms $tk $st)" "$research_sid"
+        if [[ $? -eq 130 ]]; then
+            print -P "%F{yellow}[PARALLEL]%f Preflight interrupted for $cid - leaving in Researching state for resume"
+            return 130
+        fi
         tsk -f "$TASKS_FILE" update "$cid" Ready
         # This item's PRP becomes the contract for the next item in the chain.
         prev_id="$cid"; prev_dirname="$cdir"
@@ -5017,17 +5161,23 @@ start_background_research() {
         return 0
     fi
 
-    # Skip if PRP already exists
-    if [[ -f "$dirname/PRP.md" ]]; then
-        print -P "%F{yellow}[PARALLEL]%f PRP for $id already exists, skipping background research"
-        return 0
-    fi
-
     # Skip if an active supervisor already has this item queued/active (prevents
     # duplicate launches when execute_item races ahead of a still-running chain).
+    # Checked before the PRP test: that chain may still be preflighting this PRP.
     if [[ -n "$RESEARCH_PID" ]] && kill -0 "$RESEARCH_PID" 2>/dev/null && [[ -n "${RESEARCH_DIRNAMES["$id"]}" ]]; then
         print -P "%F{cyan}[PARALLEL]%f $id already queued in background research (PID $RESEARCH_PID), not relaunching"
         return 0
+    fi
+
+    # Skip if PRP already exists AND its plan preflight has settled. A PRP whose
+    # stamp is missing or stale still needs the (background) preflight, so the
+    # chain is launched and its first item takes the existing-PRP branch.
+    if [[ -f "$dirname/PRP.md" ]] && prd_preflight_settled "$dirname"; then
+        print -P "%F{yellow}[PARALLEL]%f PRP for $id already exists, skipping background research"
+        return 0
+    fi
+    if [[ -f "$dirname/PRP.md" ]]; then
+        print -P "%F{cyan}[PARALLEL]%f PRP for $id exists but its plan preflight has not settled - background research will preflight it"
     fi
 
     # Build the chain and register the plan
@@ -5072,9 +5222,11 @@ wait_for_background_research() {
     print -P "%F{cyan}[PARALLEL]%f Waiting for $id (PID $RESEARCH_PID, max ${max_wait}s)..."
 
     while true; do
-        # 1. PRP exists -> success
-        if [[ -f "$dirname/PRP.md" ]]; then
-            print -P "%F{green}[PARALLEL]%f PRP ready for $id (${elapsed}s)"
+        # 1. PRP exists and the chain's background preflight has settled on it
+        #    (stamp matches) -> success. A PRP whose stamp is missing or stale is
+        #    still being corrected in the chain; keep waiting.
+        if [[ -f "$dirname/PRP.md" ]] && prd_preflight_settled "$dirname"; then
+            print -P "%F{green}[PARALLEL]%f PRP ready for $id (${elapsed}s$([[ "$PREFLIGHT" == "true" ]] && print -r -- ", plan preflighted"))"
             rd_unset "$id"
             return 0
         fi
@@ -5870,6 +6022,9 @@ _item_context_notes() {
     if [[ -s "$d/supervisor/HUMAN_NOTES.md" ]]; then
         out+=$'\n\n'"GUIDANCE FROM THE HUMAN OPERATOR for this item (authoritative - it overrides the PRP where they conflict):"$'\n'"$(<"$d/supervisor/HUMAN_NOTES.md")"
     fi
+    if [[ -s "$d/supervisor/preflight-defects.md" ]]; then
+        out+=$'\n\n'"KNOWN PLAN DEFECTS (the pipeline's plan preflight could not get them corrected; verify before relying on those parts of the PRP):"$'\n'"$(<"$d/supervisor/preflight-defects.md")"
+    fi
     print -r -- "$out"
 }
 
@@ -6303,7 +6458,16 @@ it is carried forward verbatim.
         cp -f "$dirname/PRP.md" "$prp_bak"
     fi
 
-    local prompt
+    local prompt sup_checks sup_check_deferred sup_check_plan
+    # Required-check evidence for the supervisor: exact command, terminal result
+    # and the remaining blocker (ITEM_FAIL_CHECKS is written by prd_checks_note).
+    sup_checks="none ran or none failed"
+    if [[ -n "$ITEM_FAIL_CHECKS" ]]; then
+        sup_checks="$ITEM_FAIL_CHECKS
+$(prd_checks_blockers_text 2>/dev/null | head -c 5000)"
+    fi
+    sup_check_deferred="${CHECK_DEFERRED:-none}${CHECK_DEFERRED:+ (ledger: $SESSION_DIR/checks/ledger.jsonl)}"
+    sup_check_plan=$(prd_checks_plan_text | tr '\n' ';' | cut -c1-400)
     prompt=$(cat <<SUPERVISOR_EOF
 You are the PIPELINE SUPERVISOR of an autonomous implementation pipeline (run-prd.sh).
 You are woken only when a work item fails. An implementation attempt just ended without
@@ -6340,6 +6504,9 @@ escalate red tape.
 - Failure kind reported by the orchestrator: ${ITEM_FAIL_KIND:-unknown}
 - Detail: ${ITEM_FAIL_DETAIL:-n/a}
 - Output of the failed attempt: ${ITEM_FAIL_LOG:-(not captured)}
+- Required checks the ORCHESTRATOR ran after the agent exited (exact command, exit code, output tail): $sup_checks
+- Deferred checks (run only at the final gate, on the integrated revision): $sup_check_deferred
+- Check configuration: $CHECKS_FILE ($sup_check_plan)
 - Supervisor round for this item in this run: $round of $SUPERVISOR_MAX_ROUNDS (after the last round the item is escalated to a human)
 - Earlier decisions on this item:
 $history
@@ -6817,8 +6984,12 @@ ${declared:-(no other item depends on $id)}
 - Supervisor decision: ${df:-(none)}
 - Supervisor session (this item): ${SUP_SESSION_ID:-prd-supervisor-${SESSION_DIR:t}}
 - Failed attempt output: ${ITEM_FAIL_LOG:-(not captured)}
+- Required checks run by the pipeline (exact command, exit code, output tail): ${ITEM_FAIL_CHECKS:-(none ran or none failed)}
 - Partial work set aside at: ${QUARANTINE_REF:-(nothing to set aside)}
 - Agent history: \`$PRD_SV transcript prd-impl-${dirname:t} --last 40\`
+
+## Required check results
+$( if [[ -n "$ITEM_FAIL_CHECKS" && -f "$ITEM_FAIL_CHECKS" ]]; then head -c 6000 "$ITEM_FAIL_CHECKS"; else print -r -- "(no required check failed; see the supervisor decision above)"; fi )
 
 ## To resume
 1. Fix what is described above.
@@ -6983,6 +7154,7 @@ execute_item() {
         ITEM_FAIL_KIND=""
         ITEM_FAIL_DETAIL=""
         ITEM_FAIL_LOG=""
+        ITEM_FAIL_CHECKS=""
         _execute_item_attempt "$@"
         rc=$?
         case $rc in 0|3|130) return $rc ;; esac
@@ -7361,6 +7533,20 @@ $issue_feedback
         run_with_retry tsk_cmd update "$id" Implementing
     fi
 
+    # Plan preflight (lightweight, bounded): cited files exist, the approach
+    # covers the requirements, acceptance checks can fail. Defects go back to
+    # research before an implementing agent spends hours on the plan. Normally
+    # already done by the background research chain right after it wrote the
+    # PRP (wait_for_background_research returns only once the stamp matches),
+    # so this is a stamped no-op; it runs for real only when no chain
+    # preflighted this PRP (main-path research, resumed run, chain died
+    # mid-preflight). An unavailable preflight is a warning, never a failure.
+    prd_plan_preflight "$id" "$dirname" "$(get_item_title $phase_num $ms_num $task_num $subtask_num)" "$(get_item_description $phase_num $ms_num $task_num $subtask_num)"
+    if [[ $? -eq 130 ]]; then
+        print -P "%F{yellow}[INTERRUPTED]%f Plan preflight interrupted for $id - leaving in Implementing state for resume"
+        return 130
+    fi
+
     # Start background research for next item if parallel research is enabled
     if [[ "$PARALLEL_RESEARCH" == "true" ]]; then
         if get_next_item $phase_num $ms_num $task_num $subtask_num; then
@@ -7548,6 +7734,37 @@ You are executing the PRP for $(get_scope_name) $id ($dirname/PRP.md). When the 
         fi
     fi
 
+    # No changes + no success => nothing was done and there is nothing to
+    # verify: no-op (Failed), before any check runs.
+    local _has_changes=""
+    _has_changes=$(git diff HEAD --name-only -- ':!**/tasks.json' 2>/dev/null; git ls-files --others --exclude-standard -- ':!**/tasks.json' 2>/dev/null)
+    if [[ "$agent_reported_success" != "true" && -z "$_has_changes" ]]; then
+        print -P "%F{red}[FAILED]%f No changes and no success signal for $id - marking as Failed and continuing"
+        _item_fail_note "$dirname" no_op "The agent finished (exit 0) without changing any file and without reporting success." "$agent_output_file"
+        rm -f "$agent_output_file"
+        CURRENT_PROCESSING_STATUS="Failed"
+        restore_tasks_json "Failed"
+        return 1
+    fi
+
+    # --- Orchestrator-owned checks (PROJECT CHECKS in the manual) ------------
+    # The agent process has EXITED: the project's declared checks now run with
+    # the pipeline's lifetime, not the agent session's, and every one ends in a
+    # recorded outcome. An ordinary failure went back to the same agent (fix
+    # loop) inside prd_checks_enforce; what comes back here is: 0 passed or
+    # nothing configured · 1/3 still failing (recorded Failed) · 4 needs the
+    # supervisor (agent blocked, or a required check stayed unverified) ·
+    # 130 shutdown. See check-gate.zsh.
+    prd_checks_enforce "$id" "$dirname" "$impl_agent" "$impl_sid"
+    case $? in
+        0) ;;
+        130) print -P "%F{yellow}[INTERRUPTED]%f Check run interrupted for $id - rolling back to Planned (PRP + tree work preserved for resume)"
+             restore_tasks_json "Planned"; rm -f "$agent_output_file"; return 130 ;;
+        1|3) rm -f "$agent_output_file"; return 1 ;;
+        *)   rm -f "$agent_output_file"; return 4 ;;
+    esac
+    local check_verify_context=""
+
     # Handle "issue" result - retry with feedback
     if [[ "$agent_reported_issue" == "true" ]]; then
         print -P "%F{yellow}[ISSUE]%f Agent reported an issue for $id"
@@ -7557,10 +7774,25 @@ You are executing the PRP for $(get_scope_name) $id ($dirname/PRP.md). When the 
         # the blanket "delete the PRP and re-research" below. PRP and status
         # are left untouched for it.
         if supervisor_enabled; then
-            _item_fail_note "$dirname" issue "The implementation agent reported: ${issue_message:-(no message; see output)}" "$agent_output_file"
-            rm -f "$agent_output_file"
-            return 4
+            if [[ "$CHECK_VERIFIED" == "true" ]]; then
+                # The declared checks PASS on the agent's tree. A one-shot agent
+                # that launched a check with bg_run and ended its turn reports
+                # "issue" while that check is still "running" (it died with
+                # the session). The checks are done now and pass: ask the agent
+                # to confirm (bounded check-in below) before waking a supervisor.
+                print -P "%F{yellow}[ISSUE]%f The declared checks pass on the current tree — asking the agent to confirm before anything else."
+                check_verify_context="You reported this issue earlier: ${issue_message:-(no message)}. The pipeline has since run the project's declared checks on your tree, after you exited, and they PASS. If the only thing you were waiting on was a background check, it is finished — do not report an issue for that. If a genuine blocker remains, say exactly which decision, credential or permission it needs."
+                agent_reported_issue=false
+            else
+                [[ -n "$ITEM_FAIL_CHECKS" ]] || prd_checks_note "$dirname" "The agent reported an issue: ${issue_message:-(no message)}"
+                _item_fail_note "$dirname" issue "The implementation agent reported: ${issue_message:-(no message; see output)}${ITEM_FAIL_CHECKS:+ Required checks: $ITEM_FAIL_CHECKS}" "$agent_output_file"
+                rm -f "$agent_output_file"
+                return 4
+            fi
         fi
+        if [[ "$agent_reported_issue" != "true" ]]; then
+            :   # the passing checks made the issue moot: the check-in below asks the agent to confirm
+        else
 
         # Track retry count
         local retry_file="$dirname/.issue_retry_count"
@@ -7614,6 +7846,7 @@ FEEDBACK_EOF
 
         # Return special code to signal issue-retry (not failure, not success)
         return 2
+        fi
     fi
 
     # Restore tasks.json from HEAD to undo any agent modifications to it
@@ -7621,27 +7854,30 @@ FEEDBACK_EOF
     print -P "%F{cyan}[PROTECT]%f Restoring tasks.json (agents must not modify it directly)..."
 
     # Completion is gated on the agent's explicit self-certification:
-    # {"result":"success"} == "I ran the tests, they pass, this item is done".
-    # A non-empty git diff is NOT sufficient proof — code can be written without
-    # being tested. Validation runs only end-of-run by design, so the per-task
-    # gate is the implementing agent's own success signal. Files-changed is kept
-    # only as a sanity check (no changes + no success => no-op => Failed).
+    # {"result":"success"} == "I ran the tests, they pass, this item is done"
+    # — now PLUS the project's declared checks, which the orchestrator ran
+    # itself above (prd_checks_enforce): no item is Complete while a required
+    # check fails or never completed. A non-empty git diff is still NOT
+    # sufficient proof on its own. Files-changed is kept only as a sanity check
+    # (no changes + no success => no-op => Failed, handled above).
     if [[ "$agent_reported_success" == "true" ]]; then
         print -P "%F{green}[OK]%f Agent confirmed success for $id"
         CURRENT_PROCESSING_STATUS="Complete"
         restore_tasks_json "Complete"
-        rm -f "$dirname/.issue_retry_count" "$dirname/issue_feedback.md"
+        rm -f "$dirname/.issue_retry_count" "$dirname/issue_feedback.md" "$dirname/supervisor/preflight-defects.md"
     else
-        # No explicit success. If files changed, CHECK IN with the agent: it may
-        # have done the work without emitting the result JSON. The check-in is
-        # deliberately PATIENT (VERIFY_ATTEMPTS re-prompts x VERIFY_GRACE
-        # polling, progress markers the orchestrator actually reads): running
-        # an item's checks legitimately takes 3-5 min on a fast box and 15+ on
-        # a slow one, and while a check runs the agent physically cannot print
-        # its verdict. An attempt only counts as dead after VERIFY_GRACE
-        # seconds of TOTAL silence (no verdict in any record, no marker or
-        # session movement), and a verdict is accepted from wherever it
-        # landed: the stdout capture, the pi session file, or the marker log.
+        # No explicit success (or an "issue" the passing checks made moot: see
+        # check_verify_context). CHECK IN with the agent: it may have done the
+        # work without emitting the result JSON. The check-in is deliberately
+        # PATIENT (VERIFY_ATTEMPTS re-prompts x VERIFY_GRACE polling, progress
+        # markers the orchestrator actually reads): when the pipeline had no
+        # declared checks to run, the agent runs the item's own checks here and
+        # that legitimately takes 3-5 min on a fast box and 15+ on a slow one;
+        # when the declared checks already ran, the agent is only asked to
+        # confirm. An attempt only counts as dead after VERIFY_GRACE seconds of
+        # TOTAL silence (no verdict in any record, no marker or session
+        # movement), and a verdict is accepted from wherever it landed: the
+        # stdout capture, the pi session file, or the marker log.
         local modified_files=$(git diff HEAD --name-only -- ':!**/tasks.json' 2>/dev/null)
         local untracked_files=$(git ls-files --others --exclude-standard -- ':!**/tasks.json' 2>/dev/null)
         if [[ -n "$modified_files" || -n "$untracked_files" ]]; then
@@ -7660,7 +7896,13 @@ FEEDBACK_EOF
 
             while (( verify_attempt <= VERIFY_ATTEMPTS )); do
                 verify_out=$(mktemp)
-                verify_prompt="For $(get_scope_name) $id you modified files but did not emit a final result. Run this item's checks now — FOR REAL (do not skip, truncate, or approximate them); taking many minutes is expected and fine. While any long check runs, keep the pipeline informed by appending one line to $verify_markers when it starts and one when it ends (e.g. echo \"\$(date -Is) running the test suite\" >> $verify_markers). When the checks pass, output exactly: {\"result\":\"success\"}. If something is genuinely wrong, output: {\"result\":\"issue\",\"message\":\"...\"} and explain. Either way, also append a final line 'RESULT success' or 'RESULT issue' to $verify_markers. Shell safety: never wait on a process with pgrep/pidof using a pattern that appears in your own command line — your bash -c wrapper matches itself and the wait never exits; poll the artifact the process produces (log tail, done-flag file) instead, bracket-escape any pgrep -f pattern (e.g. pgrep -f '[v]alidate\.sh'), and wrap any poll in timeout 300 so it cannot hang the run."
+                if [[ "$CHECK_VERIFIED" == "true" ]]; then
+                    # The declared checks already ran on this tree: the agent must not
+                    # burn 15 minutes re-running them — it confirms, or names the blocker.
+                    verify_prompt="For $(get_scope_name) $id the pipeline ran the project's declared checks on your current tree after you exited. Result: $CHECK_SUMMARY. Do NOT re-run them and do NOT change code unless a check above demands it. $check_verify_context Confirm now that the work for this item is complete: output exactly {\"result\":\"success\"}. If something is genuinely wrong — including a decision, credential or permission you need from a human — output {\"result\":\"issue\",\"message\":\"...\"} and say exactly what is needed. Either way, also append one final line 'RESULT success' or 'RESULT issue' to $verify_markers. Shell safety: if you do run any command, never wait on a process with pgrep/pidof using a pattern that appears in your own command line, and wrap any wait in timeout 300."
+                else
+                    verify_prompt="For $(get_scope_name) $id you modified files but did not emit a final result. Run this item's checks now — FOR REAL (do not skip, truncate, or approximate them); taking many minutes is expected and fine. While any long check runs, keep the pipeline informed by appending one line to $verify_markers when it starts and one when it ends (e.g. echo \"\$(date -Is) running the test suite\" >> $verify_markers). NEVER launch a check with bg_run or in the background and then end your turn: a launch receipt is not a result and this session kills its background jobs when you finish — run it in the foreground with a tool timeout long enough. When the checks pass, output exactly: {\"result\":\"success\"}. If something is genuinely wrong, output: {\"result\":\"issue\",\"message\":\"...\"} and explain. Either way, also append a final line 'RESULT success' or 'RESULT issue' to $verify_markers. Shell safety: never wait on a process with pgrep/pidof using a pattern that appears in your own command line — your bash -c wrapper matches itself and the wait never exits; poll the artifact the process produces (log tail, done-flag file) instead, bracket-escape any pgrep -f pattern (e.g. pgrep -f '[v]alidate\.sh'), and wrap any poll in timeout 300 so it cannot hang the run."
+                fi
                 [[ -n "$verify_msg" ]] && verify_prompt="$verify_msg
 
 $verify_prompt"
@@ -7748,9 +7990,22 @@ $verify_prompt"
             if [[ "$verify_v" == "success" ]]; then
                 print -P "%F{green}[OK]%f Agent confirmed success for $id on re-prompt"
                 rm -f "$verify_out" "$verify_total" "$verify_markers"
+                # The agent was only asked to confirm, but if it touched the tree
+                # anyway the checks' evidence is stale: run them again (with the
+                # fix loop) before the item may be Complete.
+                if [[ "$(_prd_tree_fingerprint)" != "$CHECK_TREE" ]]; then
+                    print -P "%F{cyan}[CHECKS]%f $id: the tree changed during the check-in — re-running the declared checks."
+                    prd_checks_enforce "$id" "$dirname" "$impl_agent" "$impl_sid"
+                    case $? in
+                        0) ;;
+                        130) return 130 ;;
+                        1|3) return 1 ;;
+                        *)   return 4 ;;
+                    esac
+                fi
                 CURRENT_PROCESSING_STATUS="Complete"
                 restore_tasks_json "Complete"
-                rm -f "$dirname/.issue_retry_count" "$dirname/issue_feedback.md"
+                rm -f "$dirname/.issue_retry_count" "$dirname/issue_feedback.md" "$dirname/supervisor/preflight-defects.md"
             elif [[ "$verify_v" == "issue" ]]; then
                 # The agent used its check-in to report a genuine blocker: same
                 # routing as an "issue" from the main run - the supervisor
@@ -7775,13 +8030,6 @@ $verify_prompt"
                 restore_tasks_json "Failed"
                 return 1
             fi
-        else
-            print -P "%F{red}[FAILED]%f No changes and no success signal for $id - marking as Failed and continuing"
-            _item_fail_note "$dirname" no_op "The agent finished (exit 0) without changing any file and without reporting success." "$agent_output_file"
-            rm -f "$agent_output_file"
-            CURRENT_PROCESSING_STATUS="Failed"
-            restore_tasks_json "Failed"
-            return 1
         fi
     fi
 
@@ -9382,6 +9630,11 @@ fi
 
 # Final Validation Step (skip if bug-hunt only mode)
 if [[ "$ONLY_BUG_HUNT" != "true" ]]; then
+# Final check gate BEFORE the expensive validation: every check deferred from
+# the per-item gate (stage "final", or CHECK_DEFER) runs now against the
+# integrated revision. A required check that fails or never ran blocks the
+# release (exit 1) — validation must not run on top of a known-broken tree.
+prd_checks_final_gate_or_halt pre-validation commit
 print -P "\n%F{magenta}[VALIDATION]%f Starting final validation..."
 PRD_PANE_LABEL="validation" PRD_PANE_JSON=1 PI_AGENT_TIMEOUT=$VALIDATION_TIMEOUT run_with_retry_stdin "$VALIDATION_PROMPT" $VALIDATION_AGENT --no-session
 validation_rc=$?
@@ -9419,7 +9672,9 @@ if [[ -f "validation_report.md" ]]; then
     VAL_HAS_ISSUES="missing"
     VAL_ISSUE_COUNT="-1"
     if [[ -f "validation_result.json" ]]; then
-        VAL_HAS_ISSUES=$(jq -r '.hasIssues // "missing"' "validation_result.json" 2>/dev/null)
+        # `false // "missing"` would yield "missing" (jq's // treats false as empty):
+        # the clean verdict must survive as the string "false".
+        VAL_HAS_ISSUES=$(jq -r '.hasIssues | if . == null then "missing" else tostring end' "validation_result.json" 2>/dev/null)
         VAL_ISSUE_COUNT=$(jq -r '.issueCount // -1' "validation_result.json" 2>/dev/null)
         if [[ "$VAL_HAS_ISSUES" == "false" && "$VAL_ISSUE_COUNT" == "0" ]]; then
             # Explicit, self-consistent clean verdict: nothing to fix.
@@ -9456,6 +9711,16 @@ $PRD_PROTECTED_PROMPT_TXT
         PRD_PANE_LABEL="fixer" PRD_PANE_JSON=1 PI_AGENT_TIMEOUT=$FIX_TIMEOUT run_with_retry_stdin "$FIX_PROMPT" $IMPL_AGENT --no-session || fix_rc=$?
         if (( fix_rc == 0 )); then
             print -P "%F{green}[FIX]%f Fixes applied."
+            # The fixer changed code after the gate ran: the deferred checks must
+            # see the REAL final revision. A blocked gate keeps the validation
+            # artifacts in the working tree, commits nothing and stops the run.
+            prd_checks_final_gate post-fix; _pf_rc=$?
+            if (( _pf_rc != 0 )); then
+                [[ -n "$SESSION_DIR" && -d "$SESSION_DIR" ]] && cp -f ./validation_report.md ./validation_result.json ./validate.sh "$SESSION_DIR/" 2>/dev/null
+                print -P "%F{red}[HALT]%f Final check gate blocked the release after the fixer (see above). Validation artifacts are KEPT in the working tree; nothing was committed."
+                (( _pf_rc == 130 )) && exit 130
+                exit 1
+            fi
         elif (( fix_rc == 124 )); then
             print -P "%F{red}[FIX]%f Fixer agent exceeded the watchdog budget (exit 124). Fixes are INCOMPLETE — the validation report is preserved (see [CLEANUP]); re-run or finish the fixes manually."
             FIX_INCOMPLETE=1
