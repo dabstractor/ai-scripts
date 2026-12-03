@@ -403,19 +403,20 @@ prd_preflight_settled() {   # <dirname>
     [[ -n "$cur" && "$(cat "$d/.preflight.sha" 2>/dev/null)" == "$cur" ]]
 }
 
-# Lightweight preflight of an implementation plan before implementation:
+# Lightweight preflight of an implementation plan, run right after research:
 # deterministic file-existence scan + one bounded agent pass over the PRP.
 # Defects go back to the research session for correction, up to
 # PREFLIGHT_FIX_MAX rounds; what cannot be corrected is recorded in
 # <item>/supervisor/preflight-defects.md and handed to the implementer as
 # context. Never blocks for a missing formal format or missing tests, and an
 # unavailable preflight agent is a warning, not a failure.
-# Runs inside the background research chain (run_research_supervisor), off the
-# critical path; the main path's call is a stamped no-op or the fallback.
+# Runs ONLY inside the background research chain (run_research_supervisor), off
+# the critical path. HARD RULE: after research or not at all. The main path
+# never calls it; nothing here may delay an item that already has a PRP.
 # Returns 0 or 130 (pipeline shutdown).
 # Usage: prd_plan_preflight <id> <dirname> <title> <description> [<research-session>]
 # <research-session> is the session that wrote the PRP and receives the
-# correction rounds. It defaults to the main-path research session
+# correction rounds. It defaults to the serial research session name
 # (prd-prp-<item>); the chain passes its own (prd-research-<item>) so the
 # corrections resume the agent that actually wrote the plan.
 prd_plan_preflight() {
@@ -429,7 +430,7 @@ prd_plan_preflight() {
     vf="$sdir/preflight-verdict.json"
     local missing round=0 out v defects fix_prompt rc sid="${5:-prd-prp-$(basename "$dirname")}"
     missing=$(_prd_preflight_missing_paths "$dirname/PRP.md")
-    print -P "%F{cyan}[PREFLIGHT]%f $id: checking the plan before implementation (correction rounds available: $PREFLIGHT_FIX_MAX)..."
+    print -P "%F{cyan}[PREFLIGHT]%f $id: checking the plan after research (correction rounds available: $PREFLIGHT_FIX_MAX)..."
     while (( round <= PREFLIGHT_FIX_MAX )); do
         rm -f "$vf"
         out=$(mktemp -t prd-preflight.XXXXXX)

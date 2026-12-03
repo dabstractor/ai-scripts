@@ -722,7 +722,8 @@ for _prd_num in CHECK_TIMEOUT CHECK_RETRY_MAX CHECK_KILL_AFTER CHECK_FIX_MAX; do
     fi
 done
 unset _prd_num _prd_val
-# Plan preflight: a lightweight check of every fresh PRP before implementation
+# Plan preflight: a lightweight check of every fresh PRP right after research, inside
+# the background research chain only (HARD RULE: after research or not at all)
 # (cited files exist, the approach covers the requirements, acceptance checks
 # can fail). Defects go back to research for up to PREFLIGHT_FIX_MAX rounds.
 PREFLIGHT="${PREFLIGHT:-true}"
@@ -5152,9 +5153,9 @@ $issue_feedback
         # Plan preflight runs HERE, off the critical path: its correction rounds
         # resume this item's research session ($research_sid), and the item is
         # only marked Ready once the plan is settled, so the next item's
-        # contract is the corrected PRP. The main path's own preflight call is
-        # then a stamped no-op (prd_preflight_settled); if this supervisor dies
-        # mid-preflight the main path runs it serially, as before.
+        # contract is the corrected PRP. The main path NEVER prefights: it only
+        # waits for the stamp (prd_preflight_settled) while this supervisor is
+        # alive; if this supervisor dies mid-preflight the item implements as is.
         prd_plan_preflight "$cid" "$cdir" "$(get_item_title $ph $ms $tk $st)" "$(get_item_description $ph $ms $tk $st)" "$research_sid"
         if [[ $? -eq 130 ]]; then
             print -P "%F{yellow}[PARALLEL]%f Preflight interrupted for $cid - leaving in Researching state for resume"
@@ -5583,10 +5584,32 @@ _sup_pool() {
     print -r -- "$SUPERVISOR_AGENT_POOL"
 }
 
+# WHO is talking. Every notification to a human leads with this: a directory
+# basename ("project3") identifies nothing across projects and machines, so a
+# notification names the absolute project root (git toplevel), its origin and
+# branch, the host, the full session directory and the pipeline PID.
+# Prints two markdown lines: **Project:** ... / **Session:** ...
+_prd_notify_identity() {
+    local cwd=${PWD:A} root; root=$(git rev-parse --show-toplevel 2>/dev/null); [[ -n "$root" ]] || root=$cwd
+    local where=$root; [[ "$cwd" == "$root" ]] || where="$cwd (repo $root)"   # launched from a subdir of the repo
+    local origin; origin=$(git remote get-url origin 2>/dev/null)
+    origin=${origin%.git}; origin=${origin#ssh://}; origin=${origin#https://}; origin=${origin#http://}; origin=${origin#git@}; origin=${origin/:/\/}
+    [[ -n "$origin" ]] || origin="no remote"
+    local branch; branch=$(git branch --show-current 2>/dev/null)
+    [[ -n "$branch" ]] || branch="detached $(git rev-parse --short HEAD 2>/dev/null)"
+    local host; host=$(hostname 2>/dev/null); [[ -n "$host" ]] || host=${HOST:-unknown}
+    print -r -- "**Project:** \`$where\` — \`$origin\` · branch \`$branch\` · host \`$host\`"$'\n'"**Session:** \`${SESSION_DIR:A}\` · pipeline PID $$"
+}
+
 # Ping the human. Only when MATTERMOST_WEBHOOK_URL is a real http(s) URL (not
 # empty / a placeholder). Returns 0 only if the webhook accepted the message.
+# PRD_NOTIFY_CAPTURE=<file> (tests) appends the message there instead of posting.
 notify_human() {
     local url="${MATTERMOST_WEBHOOK_URL:-}" text="$1"
+    if [[ -n "${PRD_NOTIFY_CAPTURE:-}" ]]; then
+        print -r -- "$text" >> "$PRD_NOTIFY_CAPTURE"
+        return 0
+    fi
     [[ "$url" =~ '^https?://[^[:space:]/]+/[^[:space:]]+$' ]] || return 1
     case "${url:l}" in
         *example.*|*your-*|*your_*|*changeme*|*xxxx*|*'<'*|*placeholder*) return 1 ;;
@@ -6834,7 +6857,8 @@ SUPERVISOR_EOF
         _plog cyan SUPERVISOR "Supervisor also fixed pipeline state directly (reported to the human): ${(j:, :)_fmods}"
         local _fmsg="" _f
         for _f in "${_fmods[@]}"; do _fmsg+="- \`$_f\`"$'\n'; done
-        notify_human ":wrench: prd supervisor \`${PWD:t}\` (session \`${SESSION_DIR:t}\`) edited files while resolving **$id**:
+        notify_human ":wrench: prd supervisor edited files while resolving **$id**:
+$(_prd_notify_identity)
 ${_fmsg}Informational only — meaning-preserving repairs/formatting to keep the pipeline moving. Decision details: \`${df:A}\`" || true
     fi
     _plog magenta SUPERVISOR "Decision for $id: $(jq -r '"\(.class // "?") / \(.severity // "?")"' "$df") → $SUP_ACTION"
@@ -7008,6 +7032,7 @@ _sup_escalate() {
 # ESCALATION — $id needs a human
 
 - **When:** $(date '+%Y-%m-%d %H:%M:%S')
+$(_prd_notify_identity | sed 's/^/- /')
 - **Item:** $id — $(jq -r --arg iid "$id" '[.. | objects | select(.id? == $iid) | .title // ""][0] // ""' "$TASKS_FILE" 2>/dev/null)
 - **Class / severity:** $class / $severity
 - **Pipeline:** $([[ "$halt" == "true" ]] && print "HALTED" || print "continuing with independent items; everything that depends on $id is held")
@@ -7064,9 +7089,17 @@ ESC_EOF
     [[ -n "$chat_win" ]] && print -r -- "           Chat: tmux window '$chat_win' (interactive pi on the supervisor's session)"
     local chat_line=""
     if [[ -n "$chat_win" ]]; then
-        chat_line="**Chat:** drop into tmux window \`$chat_win\` — interactive pi on the supervisor's own session; just type to continue the diagnosis."
+        # Name the tmux session too: item ids and window names repeat across projects.
+        local chat_sess; chat_sess=$(tmux display-message -p -t "$chat_win" '#S' 2>/dev/null)
+        if [[ -n "$chat_sess" ]]; then
+            chat_line="**Chat:** \`tmux attach -t $chat_sess\` → window \`$chat_win\` — interactive pi on the supervisor's own session; just type to continue the diagnosis."
+        else
+            chat_line="**Chat:** drop into tmux window \`$chat_win\` — interactive pi on the supervisor's own session; just type to continue the diagnosis."
+        fi
     fi
-    local msg=":rotating_light: **prd pipeline needs you** — \`${PWD:t}\` · session \`${SESSION_DIR:t}\`
+    local proj_root; proj_root=$(git rev-parse --show-toplevel 2>/dev/null); [[ -n "$proj_root" ]] || proj_root=${PWD:A}
+    local msg=":rotating_light: **prd pipeline needs you**
+$(_prd_notify_identity)
 **Item:** \`$id\` — $(jq -r --arg iid "$id" '[.. | objects | select(.id? == $iid) | .title // ""][0] // ""' "$TASKS_FILE" 2>/dev/null)
 **Class / severity:** $class / $severity
 **What happened:** $summary
@@ -7075,7 +7108,7 @@ ESC_EOF
 **Pipeline:** $([[ "$halt" == "true" ]] && print "HALTED" || print "continuing with independent items")
 ${chat_line:+$chat_line
 }**Details:** \`${esc:A}\`
-Resume: \`prd task next-failed --retry && prd\`"
+Resume: \`cd $proj_root && prd task next-failed --retry && prd\`"
     if notify_human "$msg"; then
         _plog green ESCALATE "Human pinged on Mattermost."
     elif [[ -n "${MATTERMOST_WEBHOOK_URL:-}" ]]; then
@@ -7577,19 +7610,11 @@ $issue_feedback
         run_with_retry tsk_cmd update "$id" Implementing
     fi
 
-    # Plan preflight (lightweight, bounded): cited files exist, the approach
-    # covers the requirements, acceptance checks can fail. Defects go back to
-    # research before an implementing agent spends hours on the plan. Normally
-    # already done by the background research chain right after it wrote the
-    # PRP (wait_for_background_research returns only once the stamp matches),
-    # so this is a stamped no-op; it runs for real only when no chain
-    # preflighted this PRP (main-path research, resumed run, chain died
-    # mid-preflight). An unavailable preflight is a warning, never a failure.
-    prd_plan_preflight "$id" "$dirname" "$(get_item_title $phase_num $ms_num $task_num $subtask_num)" "$(get_item_description $phase_num $ms_num $task_num $subtask_num)"
-    if [[ $? -eq 130 ]]; then
-        print -P "%F{yellow}[INTERRUPTED]%f Plan preflight interrupted for $id - leaving in Implementing state for resume"
-        return 130
-    fi
+    # HARD RULE: the plan preflight runs AFTER RESEARCH, inside the background
+    # research chain (run_research_supervisor), or NOT AT ALL. It is NEVER run
+    # here. An item that has a PRP (or is Implementing) implements — nothing
+    # stands between it and the implementing agent. Do not re-add a main-path
+    # preflight.
 
     # Start background research for next item if parallel research is enabled
     if [[ "$PARALLEL_RESEARCH" == "true" ]]; then
@@ -8777,7 +8802,7 @@ supervise_commit_failure() {
             print -r -- ""
             print -r -- "Commit log: ${COMMIT_BG_LOG}"
         } > "$esc"
-        notify_human ":rotating_light: **prd pipeline commit failure** — \`${PWD:t}\` · session \`${SESSION_DIR:t}\`: $_why Details: \`${esc:A}\`" || true
+        notify_human ":rotating_light: **prd pipeline commit failure**"$'\n'"$(_prd_notify_identity)"$'\n'"$_why"$'\n'"Details: \`${esc:A}\`" || true
         print -P "%F{red}%B[ESCALATE]%b%f Commit failure needs a human: $_why"
         print -r -- "           Details: $esc"
         return 1

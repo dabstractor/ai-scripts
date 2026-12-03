@@ -7,6 +7,7 @@
 # HOME (~/.config/zsh/functions.zsh is sourced by the script). Needs tsk, mdsel,
 # jq, python3 and git; skips otherwise. Run with: zsh -f tests/smoke-e2e.zsh
 setopt pipefail
+export MATTERMOST_WEBHOOK_URL=""   # a test never pings real chat; PRD_NOTIFY_CAPTURE gets what would be posted
 for c in tsk mdsel jq python3 git; do
     (( $+commands[$c] )) || { print -r -- "smoke-e2e: skipped ($c not installed)"; exit 0; }
 done
@@ -99,6 +100,7 @@ zsh -n "$root/home/.config/zsh/functions.zsh" || fail 'stub file does not parse'
 make_project() {
     mkdir -p "$1/.prd"; cd "$1"
     git init -q . && git config user.email smoke@t && git config user.name smoke
+    git remote add origin git@github.com:acme/smoke.git
     print -r -- "# Smoke PRD" > PRD.md
     print -r -- "Feature A writes src/app.txt. Feature B writes src/b.txt and depends on A." >> PRD.md
     print -r -- '{"version":1,"checks":[' > .prd/checks.json
@@ -117,8 +119,9 @@ make_project "$root/project"
 
 run_pipeline() {   # <mode> → runs the real script in the current project; log to $root/log/<mode>.log
     local mode=$1
-    : > "$SMOKE_LOG"
+    : > "$SMOKE_LOG"; : > "$root/log/notify-$mode.txt"
     print -r -- "project $PWD" >> "$SMOKE_LOG"
+    MATTERMOST_WEBHOOK_URL= PRD_NOTIFY_CAPTURE="$root/log/notify-$mode.txt" \
     HOME="$root/home" STUB_IMPL_MODE="$mode" \
     AGENT=stub_research BREAKDOWN_AGENT=stub_breakdown IMPL_AGENT=stub_impl VALIDATION_AGENT=stub_val \
     BUG_FINDER_AGENT=stub_val CLASSIFIER_AGENT=stub_val SUPERVISOR_AGENT=stub_supervisor SUPERVISOR_SUMMARY_AGENT=stub_val \
@@ -136,19 +139,27 @@ log=$(cat "$root/log/broken.log")
 (( rc == 0 )) || { print -r -- "$log" | tail -40; fail "pipeline exit $rc (expected 0)"; }
 ok "pipeline completed with exit 0"
 
-# Plan preflight runs inside the background research chain, before the item is
-# marked Ready; the main path then waits for the stamp ("plan preflighted") and
-# does NOT run a second preflight for the same PRP.
+# HARD RULE: the plan preflight runs AFTER RESEARCH, inside the background
+# research chain (while the previous item is being implemented), or NOT AT ALL.
+# S2 is chain-researched: its preflight runs before the item is marked Ready,
+# the main path waits for the stamp ("plan preflighted") and never runs a second
+# one. S1 is main-path-researched: no implementer to overlap with, so it
+# implements immediately - no preflight, ever, on the main path.
 n_ready=$(grep -n 'PRP ready for P1.M1.T1.S2 (.*plan preflighted)' "$root/log/broken.log" | head -1 | cut -d: -f1)
 [[ -n "$n_ready" ]] || fail "background preflight: S2 never reported ready with 'plan preflighted'"
 n_impl=$(grep -n 'AGENT.*impl P1.M1.T1.S2' "$root/log/broken.log" | head -1 | cut -d: -f1)
 [[ -n "$n_impl" ]] || fail "background preflight: no impl launch line for S2"
 (( n_ready < n_impl )) || fail "background preflight: main path reached S2's implementation (line $n_impl) before its preflight settled (line $n_ready)"
-for it in P1.M1.T1.S1 P1.M1.T1.S2; do
-    c=$(grep -c "PREFLIGHT.*$it: the plan looks implementable" "$root/log/broken.log")
-    (( c == 1 )) || fail "preflight ran $c times for $it, expected exactly one pass"
-done
-ok "plan preflight ran once per PRP inside the background chain and settled before implementation"
+c=$(grep -c 'PREFLIGHT.*P1.M1.T1.S2: the plan looks implementable' "$root/log/broken.log")
+(( c == 1 )) || fail "preflight ran $c times for P1.M1.T1.S2, expected exactly one pass in the background chain"
+c=$(grep -c 'PREFLIGHT.*P1.M1.T1.S1' "$root/log/broken.log")
+(( c == 0 )) || fail "the main path ran a preflight for P1.M1.T1.S1 ($c line(s)) - preflight is after research or not at all"
+n_exec=$(grep -n '>>> EXECUTING P1.M1.T1.S1' "$root/log/broken.log" | head -1 | cut -d: -f1)
+n_launch=$(grep -n 'AGENT.*impl P1.M1.T1.S1' "$root/log/broken.log" | head -1 | cut -d: -f1)
+[[ -n "$n_exec" && -n "$n_launch" ]] || fail "no EXECUTING/impl launch pair for P1.M1.T1.S1"
+c=$(sed -n "${n_exec},${n_launch}p" "$root/log/broken.log" | grep -c 'PREFLIGHT')
+(( c == 0 )) || fail "a [PREFLIGHT] line sits between EXECUTING P1.M1.T1.S1 and its implementation launch"
+ok "plan preflight: once per chain-researched PRP (overlapped with the previous implementer), never on the main path"
 grep -q 'SUPERVISOR WOKEN' "$SMOKE_LOG" && fail "the supervisor was woken for routine work"
 ok "the failure supervisor was never woken"
 grep -q '^fix P1.M1.T1.S2$' "$SMOKE_LOG" || fail "no fix round for the broken item"
@@ -206,5 +217,20 @@ grep -q 'command: grep -q beta src/b.txt' "$esc" || fail "escalation lacks the e
 grep -q 'STAGING_DB_URL' "$esc" || fail "escalation lacks the blocker"
 grep -q 'Remaining blocker' "$esc" || fail "escalation lacks the remaining blocker section"
 ok "escalation carries the exact command, terminal result and remaining blocker"
+# The human notification names the real project: absolute root, origin, branch,
+# host, full session dir and pipeline PID - never just a directory basename.
+proj="$root/project3"
+note="$root/log/notify-blocked.txt"
+[[ -s "$note" ]] || fail "the escalation ping was not captured (PRD_NOTIFY_CAPTURE)"
+br=$(git -C "$proj" branch --show-current)
+grep -qF "**Project:** \`$proj\`" "$note" || fail "notification lacks the absolute project root"
+grep -qF "\`github.com/acme/smoke\`" "$note" || fail "notification lacks the repo origin"
+grep -qF "branch \`$br\`" "$note" || fail "notification lacks the branch"
+grep -qF 'host `' "$note" || fail "notification lacks the host"
+grep -qF "**Session:** \`$proj/$SESSION\`" "$note" || fail "notification lacks the full session dir"
+grep -qF 'pipeline PID ' "$note" || fail "notification lacks the pipeline PID"
+grep -qF "Resume: \`cd $proj && prd task next-failed --retry && prd\`" "$note" || fail "notification's resume line is not runnable as is"
+grep -qE 'needs you\*\* — \`[^\`/]+\`' "$note" && fail "notification still leads with a bare directory basename"
+ok "notification identifies the project (root, origin, branch, host, session, PID); resume line is runnable as is"
 print -r -- ""
 print -r -- "smoke-e2e: all tests passed"

@@ -147,8 +147,8 @@ ORCHESTRATOR after the agent has exited (see
 \(-> verify \(-> commit (via
 .BR stagecoach ,
 in the background).
-The plan preflight is a quick, bounded check of a fresh PRP before any
-implementation: cited files exist, the approach covers the requirements, and
+The plan preflight is a quick, bounded check of a fresh PRP right after
+research: cited files exist, the approach covers the requirements, and
 every acceptance check can fail when the behaviour is wrong. Defects go back
 to the research session for up to
 .B PREFLIGHT_FIX_MAX
@@ -1616,8 +1616,8 @@ when present, else
 .B false
 disables the plan preflight (every fresh PRP is otherwise checked once, by
 content hash). The preflight runs inside the background research phase, right
-after the research agent writes the PRP and before the item is marked Ready;
-the main path only runs it itself when no chain preflighted the PRP. Default
+after the research agent writes the PRP and before the item is marked Ready.
+It never runs on the main path: an item that has a PRP implements. Default
 .BR true .
 .TP
 .B PREFLIGHT_FIX_MAX
