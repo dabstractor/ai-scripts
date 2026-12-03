@@ -101,9 +101,12 @@ PERFORMANCE / DISPLAY
                                                            [PRD_TMUX_SPLIT=h]
       Ctrl+P (no prefix) opens a side-by-side prd status pane while tmux panes are on.
 
-AGENTS  (single-word wrapper functions from ~/.config/zsh/functions.zsh)
+AGENTS  (wrapper names from ~/.config/zsh/functions.zsh)
+  Role values may start with PI_PROVIDER=..., PI_MODEL=..., PI_THINKING=...
+  followed by one wrapper name. No shell commands or CLI flags in the value.
+  pioa honors all three settings; PI_THINKING overrides stage defaults.
   AGENT=piz              research/PRP writing, task integration, cleanup
-  BREAKDOWN_AGENT=pioa   task breakdown (--thinking xhigh) + delta PRD
+  BREAKDOWN_AGENT=pioa   task breakdown (default: xhigh) + delta PRD
   IMPL_AGENT=pizf        implementation, verify re-prompt, post-validation fixer
   VALIDATION_AGENT=pizr  final validation
   BUG_FINDER_AGENT=pizr  bug hunt + verdict nudges
@@ -179,6 +182,7 @@ EXAMPLES
   prd task status                       combined summary (main + every bugfix session)
   prd task next-failed --retry          reset next Failed item, then run `prd`
   IMPL_AGENT=pizr FIX_TIMEOUT=21600 prd per-run overrides
+  IMPL_AGENT='PI_PROVIDER=openai-codex-2 PI_THINKING=low pioa' prd
 
 Full manual: run-prd.sh --manual   (or: man -l <dir of run-prd.sh>/run-prd.1)
 __PRD_USAGE__
@@ -493,9 +497,9 @@ AGENT="${AGENT:-piz}"
 # Task breakdown on OpenAI GPT-6.2 Astra via pioa (ChatGPT subscription,
 # usage deliberately limited to interactive planning (poai) + this breakdown
 # stage). pioa is CLI-flag-only (~/.config/zsh/functions.zsh) — nothing is
-# persisted to pi settings, so a bare `pi` never inherits it. The breakdown
-# call site passes --thinking xhigh explicitly (pi clamps unsupported
-# levels). When the sub lapses: BREAKDOWN_AGENT=pizr prd ... (or restore pizr
+# persisted to pi settings, so a bare `pi` never inherits it. Breakdown
+# defaults to xhigh unless its role spec sets PI_THINKING.
+# When the sub lapses: BREAKDOWN_AGENT=pizr prd ... (or restore pizr
 # here). If auth goes stale (bogus billing/model errors), re-login:
 # pi auth (openai) log out/in again.
 BREAKDOWN_AGENT="${BREAKDOWN_AGENT:-pioa}"
@@ -504,16 +508,13 @@ BREAKDOWN_AGENT="${BREAKDOWN_AGENT:-pioa}"
 # To run implementation on the same model as planning: IMPL_AGENT=$AGENT ...
 IMPL_AGENT="${IMPL_AGENT:-pizf}"
 # Binary classifier (no tools, no session) for COSMETIC/SUBSTANTIVE & CLEAN/DIRTY.
-# MUST be a single-token function name (pizc), not a multi-word string: zsh does
-# not word-split `$VAR` in command position, so "pi -p ..." would be treated as
-# one literal command name and fail with "command not found". glm-5-turbo =
-# cheap/fast one-word answers. Retries are fresh calls (--no-session leaves
-# nothing to resume).
+# glm-5-turbo = cheap/fast one-word answers. Retries are fresh calls
+# (--no-session leaves nothing to resume).
 CLASSIFIER_AGENT="${CLASSIFIER_AGENT:-pizc}"
 # Validation agent: reads the codebase, writes validate.sh + validation_report.md,
-# and pokes at the implementation. Wants strong reasoning, so defaults to pizr
-# (pi + --thinking xhigh), matching BREAKDOWN_AGENT/BUG_FINDER_AGENT.
+# and pokes at the implementation. Defaults to pizr, like the bug finder.
 VALIDATION_AGENT="${VALIDATION_AGENT:-pizr}"
+BUG_FINDER_AGENT="${BUG_FINDER_AGENT:-pizr}"
 # DEPRECATED / UNUSED: the bug hunt used to hand a missing-JSON verdict off to
 # a separate "force" agent (strong reasoning, default pizr) that converted the
 # transcript into JSON. That recovery is now done by nudging the bug finder's
@@ -614,6 +615,18 @@ SUPERVISOR_SUMMARY_EAGER="${SUPERVISOR_SUMMARY_EAGER:-true}"
 PRD_SUP_RUN_TAG="$(date +%Y%m%d%H%M%S)-$$"
 # Wrappers a supervisor may hand a retry to (space-separated function names).
 SUPERVISOR_AGENT_POOL="${SUPERVISOR_AGENT_POOL:-}"
+
+# Convert configured role specs into single callable tokens before any launch.
+source "${PRD_SELF:h}/agent-config.zsh" || exit 1
+for _prd_role in AGENT BREAKDOWN_AGENT IMPL_AGENT VALIDATION_AGENT BUG_FINDER_AGENT \
+    CLASSIFIER_AGENT SUPERVISOR_AGENT SUPERVISOR_SUMMARY_AGENT; do
+    _prd_configure_agent "$_prd_role" || exit 1
+done
+unset _prd_role
+PRD_BREAKDOWN_THINKING=$(_prd_agent_thinking "$BREAKDOWN_AGENT" xhigh)
+PRD_REBREAKDOWN_THINKING=$(_prd_agent_thinking "$BREAKDOWN_AGENT" high)
+PRD_SUPERVISOR_THINKING=$(_prd_agent_thinking "$SUPERVISOR_AGENT" xhigh)
+
 # Set a failed item's partial work aside (a git ref) instead of leaving it in
 # the working tree for every later agent to trip over / accidentally commit.
 QUARANTINE_FAILED="${QUARANTINE_FAILED:-true}"
@@ -2231,7 +2244,6 @@ determine_session_state() {
 }
 
 # Bug finding configuration
-BUG_FINDER_AGENT="${BUG_FINDER_AGENT:-pizr}"
 BUG_RESULTS_FILE="${BUG_RESULTS_FILE:-TEST_RESULTS.md}"
 BUGFIX_SCOPE="${BUGFIX_SCOPE:-subtask}"
 SKIP_BUG_FINDING="${SKIP_BUG_FINDING:-false}"
@@ -5457,7 +5469,7 @@ agent_register() {
           --argjson arts "$(print -rl -- "${arts[@]}" | jq -R . | jq -s .)" \
           '{role: $role, item: $item, key: $key, agent: $agent, session: $session, tag: $tag,
             cwd: $cwd, prompt_file: $pf, started: $started, artifacts: $arts,
-            args: $ARGS.positional}' --args "$@" > "$dir/$role-$key.json" 2>/dev/null
+            args: $ARGS.positional}' --args -- "$@" > "$dir/$role-$key.json" 2>/dev/null
     return 0
 }
 
@@ -5488,20 +5500,30 @@ _agent_resolve() {
     local out leafline
     out=$(
         path=()                                    # nothing external can run in here
+        _prd_leaf_description() {
+            local leaf=$1 prov model think
+            shift
+            while (( $# )); do
+                case $1 in
+                    --provider) prov=$2; shift ;;
+                    --model) model=$2; shift ;;
+                    --thinking) think=$2; shift ;;
+                    --session-id|--system-prompt|--mode) shift ;;
+                    --) break ;;
+                esac
+                (( $# )) && shift
+            done
+            print -r -- "LEAF $leaf${prov:+ --provider $prov}${model:+ --model $model}${think:+ --thinking $think}"
+        }
         local _f
         for _f in pi pi-bolt claude codex gemini opencode; do
-            functions[$_f]='print -r -- "LEAF $0 ${(j: :)@}"; return 0'
+            functions[$_f]='_prd_leaf_description "$0" "$@"'
         done
         "$agent" "$@" 2>&1
     )
     leafline="${(M)${(f)out}:#LEAF[ ]*}"
     if [[ -n "$leafline" ]]; then
-        local leaf="${leafline#LEAF }"; leaf="${leaf%% *}"
-        local prov model think
-        [[ "$leafline" =~ '--provider ([^ ]+)' ]] && prov=${match[1]}
-        [[ "$leafline" =~ '--model ([^ ]+)' ]] && model=${match[1]}
-        [[ "$leafline" =~ '--thinking ([^ ]+)' ]] && think=${match[1]}
-        print -r -- "$leaf${prov:+ --provider $prov}${model:+ --model $model}${think:+ --thinking $think}"
+        print -r -- "${leafline#LEAF }"
         return 0
     fi
     print -r -- "UNRESOLVED (leaf not intercepted): $(print -r -- "${functions[$agent]}" | tr '\n' ' ' | tr -s ' ' | cut -c1-220)"
@@ -6511,12 +6533,12 @@ SUPERVISOR_EOF
     _plog magenta SUPERVISOR "Waking the supervisor ($SUPERVISOR_AGENT) for $id — ${ITEM_FAIL_KIND:-failure}: ${ITEM_FAIL_DETAIL:-no detail} (round $round/$SUPERVISOR_MAX_ROUNDS)"
     export PRD_SV_SESSION_DIR="${SESSION_DIR:A}" PRD_SV_AGENT_POOL="$(_sup_pool)"
     PRD_PANE_LABEL="supervisor $id" PRD_PANE_SESSION="$ssid" PI_AGENT_TIMEOUT="$SUPERVISOR_TIMEOUT" \
-        run_with_retry_stdin "$prompt" $SUPERVISOR_AGENT --thinking xhigh --session-id "$ssid"
+        run_with_retry_stdin "$prompt" $SUPERVISOR_AGENT --thinking "$PRD_SUPERVISOR_THINKING" --session-id "$ssid"
     if [[ "$SHUTDOWN_REQUESTED" != "true" ]] && ! _sup_decision_valid "$df"; then
         _plog yellow SUPERVISOR "No valid decision file yet — asking the supervisor to write it..."
         PRD_PANE_LABEL="supervisor $id (retry)" PRD_PANE_SESSION="$ssid" PI_AGENT_TIMEOUT="$SUPERVISOR_TIMEOUT" \
             run_with_retry_stdin "You did not write a valid decision file. Write the decision JSON now, to exactly: $df  - it needs at least \"class\", \"severity\", \"summary\", \"root_cause\" and an \"action\" that is one of retry_same, retry_fresh, replan, rebreakdown, escalate." \
-            $SUPERVISOR_AGENT --thinking xhigh --session-id "$ssid"
+            $SUPERVISOR_AGENT --thinking "$PRD_SUPERVISOR_THINKING" --session-id "$ssid"
     fi
 
     # tasks.json: the supervisor MAY repair it under its broader mandate (fix
@@ -6616,6 +6638,7 @@ prd_reexec() {
     prd_pane_cleanup_all
     [[ -n "$PRD_PROTECT_TMP" ]] && rm -rf "$PRD_PROTECT_TMP"
     [[ "$PRP_PIPELINE_RUNNING" == "$$" ]] && unset PRP_PIPELINE_RUNNING
+    _prd_restore_agent_specs
     exec "$PRD_SELF" "${PRD_ORIG_ARGS[@]}"
 }
 
@@ -6900,7 +6923,7 @@ Re-create the AFFECTED tasks in $TASKS_FILE, in place, so the work can actually 
 Then reply with a short summary: which items changed and why."
     _plog magenta SUPERVISOR "Asking the breakdown agent ($BREAKDOWN_AGENT) to re-create the tasks affected by $id..."
     PRD_PANE_LABEL="re-breakdown ($id)" PRD_PANE_SESSION="$bsid" \
-        run_with_retry_stdin "$bprompt" $BREAKDOWN_AGENT --thinking high --session-id "$bsid" --system-prompt "$TASK_BREAKDOWN_SYSTEM_PROMPT"
+        run_with_retry_stdin "$bprompt" $BREAKDOWN_AGENT --thinking "$PRD_REBREAKDOWN_THINKING" --session-id "$bsid" --system-prompt "$TASK_BREAKDOWN_SYSTEM_PROMPT"
     if [[ "$SHUTDOWN_REQUESTED" == "true" ]]; then
         cp -f "$bak" "$TASKS_FILE"
         return 130
@@ -7815,12 +7838,12 @@ _run_with_retry_core() {
         fi
 
         _agent_guard_begin "${_gsid:-$1}" "$1" "$_gsid" "$PRD_PANE_LOG" "$_gtag"
-        # Run command directly
+        # The wrapper and its arguments are already argv; don't reparse them.
         if [[ -n "$PRD_PANE_LOG" ]]; then
-            eval "${(q)@}" > "$PRD_PANE_LOG" 2>&1
+            "$@" > "$PRD_PANE_LOG" 2>&1
             local exit_status=$?
         else
-            eval "${(q)@}"
+            "$@"
             local exit_status=$?
         fi
         _agent_guard_end $exit_status
@@ -7919,16 +7942,16 @@ _run_with_retry_stdin_core() {
             # while still streaming live. Used by the bug hunt so a report
             # the agent writes only to chat (and never to BUG_RESULTS_FILE)
             # is still recoverable and detectable. pipestatus[1] = the agent
-            # (eval), not tee; tee's status is intentionally ignored.
-            eval "${(q)@}" < "$tmp" 2>&1 | tee "$CAPTURE_STDOUT"
+            # not tee; tee's status is intentionally ignored.
+            "$@" < "$tmp" 2>&1 | tee "$CAPTURE_STDOUT"
             exit_status=$pipestatus[1]
         elif [[ -n "$PRD_PANE_LOG" ]]; then
             # tmux-pane log mode: the pane's viewer is the display — send the
             # combined stream to the log it follows instead of stdout.
-            eval "${(q)@}" < "$tmp" > "$PRD_PANE_LOG" 2>&1
+            "$@" < "$tmp" > "$PRD_PANE_LOG" 2>&1
             exit_status=$?
         else
-            eval "${(q)@}" < "$tmp"
+            "$@" < "$tmp"
             exit_status=$?
         fi
         _agent_guard_end $exit_status
@@ -7993,9 +8016,9 @@ _run_agent_stdin_core() {
     done
     _agent_guard_begin "${_gsid:-$1}" "$1" "$_gsid" "$PRD_PANE_LOG" "$_gtag"
     if [[ -n "$PRD_PANE_LOG" ]]; then
-        eval "${(q)@}" < "$tmp" > "$PRD_PANE_LOG" 2>&1
+        "$@" < "$tmp" > "$PRD_PANE_LOG" 2>&1
     else
-        eval "${(q)@}" < "$tmp"
+        "$@" < "$tmp"
     fi
     local _s=$?
     _agent_guard_end $_s
@@ -9069,15 +9092,15 @@ fi
 if [[ ! -f "$TASKS_FILE" ]]; then
     print -P "%F{magenta}[PHASE 0]%f Generating breakdown..."
     mkdir -p "$SESSION_DIR/architecture"
-    # Always max thinking (xhigh) for breakdowns: decomposition + research
-    # synthesis into Phase>Milestone>Task>Subtask needs the deepest reasoning.
-    agent_register breakdown "" "$BREAKDOWN_AGENT" "prd-breakdown-$(basename "$SESSION_DIR")" "" "" "$TASK_BREAKDOWN_PROMPT" --thinking xhigh
-    PRD_PANE_LABEL="breakdown $(basename "$SESSION_DIR")" PRD_PANE_SESSION="prd-breakdown-$(basename "$SESSION_DIR")" run_with_retry_stdin "$TASK_BREAKDOWN_PROMPT" $BREAKDOWN_AGENT --thinking xhigh --session-id "prd-breakdown-$(basename "$SESSION_DIR")" --system-prompt "$TASK_BREAKDOWN_SYSTEM_PROMPT"
+    # Default to xhigh for decomposition and research synthesis unless the
+    # breakdown profile sets its own thinking level.
+    agent_register breakdown "" "$BREAKDOWN_AGENT" "prd-breakdown-$(basename "$SESSION_DIR")" "" "" "$TASK_BREAKDOWN_PROMPT" --thinking "$PRD_BREAKDOWN_THINKING"
+    PRD_PANE_LABEL="breakdown $(basename "$SESSION_DIR")" PRD_PANE_SESSION="prd-breakdown-$(basename "$SESSION_DIR")" run_with_retry_stdin "$TASK_BREAKDOWN_PROMPT" $BREAKDOWN_AGENT --thinking "$PRD_BREAKDOWN_THINKING" --session-id "prd-breakdown-$(basename "$SESSION_DIR")" --system-prompt "$TASK_BREAKDOWN_SYSTEM_PROMPT"
 
     # If file still doesn't exist, demand the agent write it
     if [[ ! -f "$TASKS_FILE" ]]; then
         print -P "%F{yellow}[PHASE 0]%f $TASKS_FILE not found. Demanding agent write it..."
-        PRD_PANE_LABEL="breakdown (retry)" PRD_PANE_SESSION="prd-breakdown-$(basename "$SESSION_DIR")" run_with_retry_stdin "You did NOT write the tasks file. You MUST write the JSON breakdown to \`./$TASKS_FILE\` (CURRENT WORKING DIRECTORY) immediately. Do NOT search for tasks.json in other directories. Create a NEW file at exactly \`./$TASKS_FILE\`. Use your file writing tools NOW." $BREAKDOWN_AGENT --thinking xhigh --session-id "prd-breakdown-$(basename "$SESSION_DIR")" --system-prompt "$TASK_BREAKDOWN_SYSTEM_PROMPT"
+        PRD_PANE_LABEL="breakdown (retry)" PRD_PANE_SESSION="prd-breakdown-$(basename "$SESSION_DIR")" run_with_retry_stdin "You did NOT write the tasks file. You MUST write the JSON breakdown to \`./$TASKS_FILE\` (CURRENT WORKING DIRECTORY) immediately. Do NOT search for tasks.json in other directories. Create a NEW file at exactly \`./$TASKS_FILE\`. Use your file writing tools NOW." $BREAKDOWN_AGENT --thinking "$PRD_BREAKDOWN_THINKING" --session-id "prd-breakdown-$(basename "$SESSION_DIR")" --system-prompt "$TASK_BREAKDOWN_SYSTEM_PROMPT"
     fi
 
     if [[ -f "$TASKS_FILE" ]]; then
@@ -9108,8 +9131,8 @@ fi
 print -P "%F{cyan}[CONFIG]%f Scope: %F{yellow}$SCOPE%f (Default: subtask)"
 [[ $BREAKDOWN_AGENT != "$AGENT" ]] && print -P "%F{cyan}[CONFIG]%f Breakdown agent: %F{yellow}$BREAKDOWN_AGENT%f"
 [[ "$PRD_TMUX_PANES_ON" == "true" ]] && print -P "%F{cyan}[CONFIG]%f tmux agent panes: %F{yellow}on%f (window $PRD_TMUX_WIN, ${PRD_TMUX_SPLIT} split; disable with --no-tmux-panes)"
-print -P "%F{cyan}[CONFIG]%f Planning agent (glm-5.2): %F{yellow}$AGENT%f"
-print -P "%F{cyan}[CONFIG]%f Implementation agent (turbo): %F{yellow}$IMPL_AGENT%f"
+print -P "%F{cyan}[CONFIG]%f Planning agent: %F{yellow}$AGENT%f"
+print -P "%F{cyan}[CONFIG]%f Implementation agent: %F{yellow}$IMPL_AGENT%f"
 _impl_cmd=$(_agent_resolve "$IMPL_AGENT" --session-id startup -p x)
 print -P "%F{cyan}[CONFIG]%f Implementation agent command: %F{yellow}${_impl_cmd//%/%%}%f"
 if [[ "$PARALLEL_RESEARCH" == "true" ]]; then
@@ -9818,17 +9841,20 @@ Output your JSON verdict now.'
             # are plain shell vars (NOT exported), so without this the child process
             # would default PARALLEL_RESEARCH to "false" and silently disable all
             # background prefetch for the bugfix run. -r must survive the recursion.
-            SKIP_BUG_FINDING=true \
-            PRD_FILE="$BUG_RESULTS_FILE" \
-            SCOPE="$BUGFIX_SCOPE" \
-            AGENT="$AGENT" \
-            PLAN_DIR="$CURRENT_BUGFIX_SESSION" \
-            PARALLEL_RESEARCH="$PARALLEL_RESEARCH" \
-            RESEARCH_DEPTH="$RESEARCH_DEPTH" \
-            SUPERVISOR_SUMMARY_EAGER="$SUPERVISOR_SUMMARY_EAGER" \
-            SUPERVISOR_SUMMARY_AGENT="$SUPERVISOR_SUMMARY_AGENT" \
-            SUPERVISOR_SUMMARY_TIMEOUT="$SUPERVISOR_SUMMARY_TIMEOUT" \
-            "$0"
+            (
+                _prd_restore_agent_specs
+                SKIP_BUG_FINDING=true \
+                PRD_FILE="$BUG_RESULTS_FILE" \
+                SCOPE="$BUGFIX_SCOPE" \
+                AGENT="$AGENT" \
+                PLAN_DIR="$CURRENT_BUGFIX_SESSION" \
+                PARALLEL_RESEARCH="$PARALLEL_RESEARCH" \
+                RESEARCH_DEPTH="$RESEARCH_DEPTH" \
+                SUPERVISOR_SUMMARY_EAGER="$SUPERVISOR_SUMMARY_EAGER" \
+                SUPERVISOR_SUMMARY_AGENT="$SUPERVISOR_SUMMARY_AGENT" \
+                SUPERVISOR_SUMMARY_TIMEOUT="$SUPERVISOR_SUMMARY_TIMEOUT" \
+                "$0"
+            )
 
             # Check if bugfix pipeline succeeded
             if [[ $? -ne 0 ]]; then

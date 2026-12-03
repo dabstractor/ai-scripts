@@ -122,8 +122,8 @@ Only when the session has no
 .BR tasks.json .
 The
 .B BREAKDOWN_AGENT
-(always at
-.BR "\-\-thinking xhigh" )
+(default thinking:
+.BR xhigh )
 writes
 .B tasks.json
 and
@@ -1154,9 +1154,7 @@ nesting. Default
 .BR 10 .
 .
 .SS Agents
-Each value must be a
-.B single word
-naming a shell function, alias or executable that accepts the pi-style
+Each value names a shell function or executable that accepts the pi-style
 arguments the pipeline passes
 .RB ( \-p ,
 .BI \-\-session\-id " name"\fR,
@@ -1164,10 +1162,25 @@ arguments the pipeline passes
 .BI \-\-thinking " level"\fR,
 .BI \-\-system\-prompt " text"\fR)
 and reads the prompt from its last argument or from stdin.
-A multi-word value such as
-.B "pi \-p"
-fails with \[lq]command not found\[rq]; wrap it in a function instead.
-The wrappers are defined in
+The wrapper name can be preceded by role-local assignments to
+.BR PI_PROVIDER ,
+.BR PI_MODEL ,
+and
+.BR PI_THINKING .
+For example, in a direnv .envrc:
+.PP
+.nf
+export IMPL_AGENT='PI_PROVIDER=openai-codex-2 PI_THINKING=low pioa'
+.fi
+.PP
+The assignments are passed only to that role's wrapper.
+.B pioa
+honors all three; other wrappers may pin their provider, model or thinking.
+A role-local
+.B PI_THINKING
+also overrides the pipeline's stage-specific thinking defaults.
+No shell expressions, extra commands or CLI flags are evaluated.
+Put custom flags in a function in
 .BR ~/.config/zsh/functions.zsh ,
 which the script sources at startup.
 .TP
@@ -1181,8 +1194,8 @@ validation artifacts.
 .B BREAKDOWN_AGENT
 Default
 .BR pioa .
-Task breakdown (always called with
-.BR "\-\-thinking xhigh" )
+Task breakdown (thinking defaults to
+.BR xhigh )
 and delta-PRD generation.
 .TP
 .B IMPL_AGENT
