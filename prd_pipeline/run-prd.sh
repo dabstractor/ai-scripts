@@ -982,6 +982,20 @@ for owner, dep in find_dangling(data, "?"):
 CANONPYEOF
 }
 
+# Research bookkeeping must never DOWNGRADE an item the main path already
+# finished. The supervisor runs in parallel and may reach its `tsk update ...`
+# minutes after the main path completed the parent — whose Complete cascades
+# down to this very item. Same clobber as restore_tasks_json step 4, other side.
+# Usage: tsk_update_if_pending <id> <status>
+tsk_update_if_pending() {
+    local st
+    st=$(jq -r --arg i "$1" '[.. | objects | select(.id? == $i) | .status][0] // ""' "$TASKS_FILE" 2>/dev/null)
+    case "$st" in
+        Complete|Failed) return 0 ;;
+    esac
+    tsk -f "$TASKS_FILE" update "$1" "$2"
+}
+
 # Robust tasks.json restoration that re-applies all legitimate status changes
 # This is CRITICAL - agents often corrupt tasks.json despite being forbidden
 # Usage: restore_tasks_json [status_for_current_item]
@@ -1061,10 +1075,19 @@ restore_tasks_json() {
     # to confirm each is legitimate, and skip the currently-implementing item
     # (handled in step 3).
     if [[ "$PARALLEL_RESEARCH" == "true" ]]; then
-        local _id _dir
+        local _id _dir _terminal
+        # Terminal AFTER the revert means the orchestrator itself put the item
+        # there (step 2.75 Failed, step 3 Complete — and tsk cascades a Complete
+        # parent down to its children). A pre-revert "Ready" snapshot of such a
+        # child must NOT undo that. It used to: the completed item's subtasks
+        # went back to Ready, tsk's ancestor recompute pulled the completed item
+        # itself back to Ready, and every dependent deferred forever on
+        # "S3=Ready" while the run marched on to validation.
+        _terminal=" $(jq -r '.. | objects | select(.status? == "Complete" or .status? == "Failed") | .id? // empty' "$TASKS_FILE" 2>/dev/null | tr '\n' ' ') "
         # Re-apply Ready (PRP.md exists = research complete)
         for _id in ${(f)_snap_ready}; do
             [[ -z "$_id" || "$_id" == "$CURRENT_PROCESSING_ID" ]] && continue
+            [[ "$_terminal" == *" $_id "* ]] && continue
             _dir="$SESSION_DIR/${_id//./}"
             if [[ -f "$_dir/PRP.md" ]]; then
                 tsk -f "$TASKS_FILE" update "$_id" Ready 2>/dev/null || true
@@ -1073,6 +1096,7 @@ restore_tasks_json() {
         # Re-apply Researching (research dir exists = actively researched)
         for _id in ${(f)_snap_researching}; do
             [[ -z "$_id" || "$_id" == "$CURRENT_PROCESSING_ID" ]] && continue
+            [[ "$_terminal" == *" $_id "* ]] && continue
             _dir="$SESSION_DIR/${_id//./}"
             if [[ -d "$_dir/research" ]]; then
                 tsk -f "$TASKS_FILE" update "$_id" Researching 2>/dev/null || true
@@ -5055,7 +5079,7 @@ run_research_supervisor() {
         fi
 
         mkdir -p "$cdir/research"
-        tsk -f "$TASKS_FILE" update "$cid" Researching
+        tsk_update_if_pending "$cid" Researching
 
         # Contract context from the previous item (passed in for item 1, prior chain item thereafter)
         local prev_context=""
@@ -5136,7 +5160,7 @@ $issue_feedback
             print -P "%F{yellow}[PARALLEL]%f Preflight interrupted for $cid - leaving in Researching state for resume"
             return 130
         fi
-        tsk -f "$TASKS_FILE" update "$cid" Ready
+        tsk_update_if_pending "$cid" Ready
         # This item's PRP becomes the contract for the next item in the chain.
         prev_id="$cid"; prev_dirname="$cdir"
     done
@@ -9612,6 +9636,33 @@ if [[ "$SKIP_EXECUTION_LOOP" != "true" ]]; then
         print -P "%F{red}[HALT]%f Failed items:"
         jq -r '[.. | objects | select(.status? == "Failed")] | .[] | "  - \(.id // "?")  \(.title // "")"' "$TASKS_FILE" 2>/dev/null | head -20
         print -P "%F{cyan}[HALT]%f Fix the root cause, then retry a failed item with:  tsk -f \"$TASKS_FILE\" next-failed --retry"
+        [[ -n "$RESEARCH_PID" ]] && kill -TERM "$RESEARCH_PID" 2>/dev/null
+        print -P "%F{blue}[GIT]%f Persisting current state before halt..."
+        smart_commit
+        exit 1
+    fi
+fi
+
+# GAP gate: a FULL walk that still leaves work items non-terminal means they
+# were deferred (rc=3 — a producer was not Complete when the cursor passed) and
+# the single document-order pass never came back for them. Nothing is Failed,
+# so the gate above stays quiet, and the run used to roll into validation and
+# bug-hunt on top of a mostly unimplemented tree. Halt and name what is stuck;
+# a re-run picks the items up now that their producers have landed.
+if [[ "$SKIP_EXECUTION_LOOP" != "true" && "$FOCUS_ONLY" != "true" ]]; then
+    _gap_list=$(jq -r '
+      def leaf: ((.subtasks? // []) | length) == 0 and ((.tasks? // []) | length) == 0 and ((.milestones? // []) | length) == 0;
+      .. | objects | select(.id? and leaf)
+      | select(.status? == "Planned" or .status? == "Researching" or .status? == "Ready" or .status? == "Implementing")
+      | "  - \(.id)  \(.status)  \(.title // "")"' "$TASKS_FILE" 2>/dev/null | head -30)
+    if [[ -n "$_gap_list" ]]; then
+        print -P ""
+        print -P "%F{red}%B[HALT]%b%f %BImplementation incomplete: work items remain unimplemented after the full walk.%b"
+        print -P "%F{red}[HALT]%f They were deferred because a dependency was not Complete when the cursor passed them,"
+        print -P "%F{red}[HALT]%f and the single document-order pass never returned. Validation will not run on top of the gap."
+        print -P "%F{red}[HALT]%f Stuck items (first 30):"
+        print -r -- "$_gap_list"
+        print -P "%F{cyan}[HALT]%f Re-run to implement them now that their producers have landed, or fix the dependency order in: $TASKS_FILE"
         [[ -n "$RESEARCH_PID" ]] && kill -TERM "$RESEARCH_PID" 2>/dev/null
         print -P "%F{blue}[GIT]%f Persisting current state before halt..."
         smart_commit
