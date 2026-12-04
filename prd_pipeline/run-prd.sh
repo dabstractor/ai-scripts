@@ -80,6 +80,11 @@ SESSIONS  (plan/NNN_hash/ - one per PRD version)
                          (the supervisor's remedy in your hands). Skips the
                          PRD-changed prompt and restarts on the new tree.
                          Optional brief for the agent: --rebreakdown-brief=TEXT
+                         Cost: FRESH agent session (the original breakdown session is
+                         200K+ tokens of history); lean prompt (tree outline, PRD and
+                         full diff on disk) refused above REBREAKDOWN_PROMPT_MAX_KB;
+                         REBREAKDOWN_DIFF_LINES of diff inline; REBREAKDOWN_CONTINUE=true
+                         reuses the original session. Thinking: PRD_REBREAKDOWN_THINKING
                                                            [REBREAKDOWN, REBREAKDOWN_BRIEF]
 
 FAILURE HANDLING  (see the manual: FAILURE SUPERVISOR)
@@ -2245,6 +2250,78 @@ hash_prd_content() {
     resolve_prd_content "$file_path" | sha256sum | cut -c1-12
 }
 
+# Schema mirror of task-processing/src/tsk.ts (BacklogSchema): the pipeline
+# applies the same rules as the tool that reads the file before every item.
+# Prints one line per defect (path, found, expected). Optional fields may be
+# absent; unknown fields are ignored (as they are by tsk).
+# Usage: tasks_schema_errors [file]   rc: 0 valid - 1 invalid - 2 unparseable
+tasks_schema_errors() {
+    python3 - "${1:-$TASKS_FILE}" <<'SCHEMAEOF'
+import json, sys
+STATUS = ("Planned", "Researching", "Ready", "Implementing", "Complete", "Failed")
+errors = []
+def err(path, found, expected):
+    errors.append("  %s: found %s, expected %s" % (path, json.dumps(found), expected))
+def is_num(x): return isinstance(x, (int, float)) and not isinstance(x, bool)
+def check_string(node, path, field, required):
+    if field not in node:
+        if required: err(path + "." + field, "<missing>", "a string")
+    elif not isinstance(node[field], str):
+        err(path + "." + field, node[field], "a string")
+def check(node, kind, path, children, child_kind, child_check):
+    if not isinstance(node, dict):
+        err(path, node, "an object"); return
+    for field in ("type", "id", "title", "status"):
+        if field not in node: err(path + "." + field, "<missing>", "a value")
+    if "type" in node and node["type"] != kind:
+        err(path + ".type", node["type"], json.dumps(kind))
+    for field in ("id", "title"): check_string(node, path, field, True)
+    if isinstance(node.get("id"), str) and not node["id"].strip():
+        err(path + ".id", node["id"], "a non-empty id")
+    if "status" in node and node["status"] not in STATUS:
+        err(path + ".status", node["status"], "one of " + ", ".join(STATUS))
+    check_string(node, path, "description", False)
+    if children and children in node:
+        kids = node[children]
+        if not isinstance(kids, list):
+            err(path + "." + children, kids, "an array of %s objects" % child_kind)
+        else:
+            for i, kid in enumerate(kids):
+                child_check(kid, "%s.%s[%d]" % (path, children, i))
+def subtask(node, path):
+    check(node, "Subtask", path, None, None, None)
+    if not isinstance(node, dict): return
+    if "story_points" not in node: err(path + ".story_points", "<missing>", "a number")
+    elif not is_num(node["story_points"]): err(path + ".story_points", node["story_points"], "a number")
+    if "dependencies" not in node: err(path + ".dependencies", "<missing>", "an array of item ids")
+    elif not isinstance(node["dependencies"], list) or not all(isinstance(d, str) for d in node["dependencies"]):
+        err(path + ".dependencies", node["dependencies"], "an array of item ids")
+    check_string(node, path, "context_scope", False)
+    if "prd_selectors" in node and (not isinstance(node["prd_selectors"], list)
+                                    or not all(isinstance(s, str) for s in node["prd_selectors"])):
+        err(path + ".prd_selectors", node["prd_selectors"], "an array of selector strings")
+def task(node, path): check(node, "Task", path, "subtasks", "Subtask", subtask)
+def milestone(node, path): check(node, "Milestone", path, "tasks", "Task", task)
+def phase(node, path): check(node, "Phase", path, "milestones", "Milestone", milestone)
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh: data = json.load(fh)
+except Exception as exc:
+    print("  %s is not parseable JSON: %s" % (sys.argv[1], exc)); sys.exit(2)
+if not isinstance(data, dict) or "backlog" not in data:
+    err("", type(data).__name__ if data is None or not isinstance(data, (dict, list)) else ("an object without backlog" if isinstance(data, dict) else "a list"),
+        "an object with a backlog array")
+elif not isinstance(data["backlog"], list):
+    err("backlog", data["backlog"], "an array of Phase objects")
+elif not data["backlog"]:
+    err("backlog", "[]", "at least one Phase")
+else:
+    for i, p in enumerate(data["backlog"]): phase(p, "backlog[%d]" % i)
+for line in errors[:200]: print(line)
+if len(errors) > 200: print("  ... and %d more" % (len(errors) - 200))
+sys.exit(1 if errors else 0)
+SCHEMAEOF
+}
+
 # Find all existing sessions
 # Returns: Space-separated list of session directory names, sorted
 get_all_sessions() {
@@ -2978,7 +3055,19 @@ elif [[ -f "$PRD_FILE" ]]; then
             print -P "%F{yellow}[SESSION]%f PRD has changed but session $(basename "$CURRENT_SESSION_DIR") is incomplete."
             print -P "%F{cyan}[SESSION]%f The resolved PRD = the main PRD + any @include companion docs. Changed component(s):"
             prd_change_report "$CURRENT_SESSION_DIR"
-            if [[ "$REBREAKDOWN" == "true" ]]; then
+            # A completed re-breakdown records the PRD hash its tree was built for.
+            # If that is exactly the current PRD, the tree is already right and only
+            # the snapshot is stale - a lost or clobbered refresh must never cost
+            # another breakdown. Refresh and continue, unless an explicit
+            # --rebreakdown asks for one or the tree no longer passes the schema.
+            _rb_applied=$(ls -t "$CURRENT_SESSION_DIR"/rebreakdown/applied-*.txt(N) 2>/dev/null | head -1)
+            if [[ "$REBREAKDOWN" != "true" && -n "$_rb_applied" && "$(<"$_rb_applied")" == "$(hash_prd_content "$PRD_FILE")" ]] \
+               && tasks_schema_errors "$CURRENT_SESSION_DIR/tasks.json" >/dev/null; then
+                print -P "%F{green}[SESSION]%f The task list was already re-broken for this exact PRD ($(basename "$_rb_applied")) - only the snapshot was stale. Refreshing it; no new breakdown."
+                write_resolved_prd "$CURRENT_SESSION_DIR/prd_snapshot.md"
+                git add "$CURRENT_SESSION_DIR/prd_snapshot.md" "$CURRENT_SESSION_DIR/prd_manifest.txt" 2>/dev/null
+                git commit -q -m "Refresh prd_snapshot after a completed re-breakdown" &>/dev/null || true
+            elif [[ "$REBREAKDOWN" == "true" ]]; then
                 # The user already chose: rebuild the tree here - no delta session, no question.
                 INTEGRATE_CHANGES=true
                 print -P "%F{cyan}[SESSION]%f --rebreakdown: the breakdown agent will rebuild the task list for these changes in this session."
@@ -4333,78 +4422,6 @@ EOF
 # removed items, retired PRPs for rewritten ones, canonical IDs, commit, snapshot
 # refresh, then a fresh run on the new tree.
 
-# Schema mirror of task-processing/src/tsk.ts (BacklogSchema): the pipeline
-# applies the same rules as the tool that reads the file before every item.
-# Prints one line per defect (path, found, expected). Optional fields may be
-# absent; unknown fields are ignored (as they are by tsk).
-# Usage: tasks_schema_errors [file]   rc: 0 valid - 1 invalid - 2 unparseable
-tasks_schema_errors() {
-    python3 - "${1:-$TASKS_FILE}" <<'SCHEMAEOF'
-import json, sys
-STATUS = ("Planned", "Researching", "Ready", "Implementing", "Complete", "Failed")
-errors = []
-def err(path, found, expected):
-    errors.append("  %s: found %s, expected %s" % (path, json.dumps(found), expected))
-def is_num(x): return isinstance(x, (int, float)) and not isinstance(x, bool)
-def check_string(node, path, field, required):
-    if field not in node:
-        if required: err(path + "." + field, "<missing>", "a string")
-    elif not isinstance(node[field], str):
-        err(path + "." + field, node[field], "a string")
-def check(node, kind, path, children, child_kind, child_check):
-    if not isinstance(node, dict):
-        err(path, node, "an object"); return
-    for field in ("type", "id", "title", "status"):
-        if field not in node: err(path + "." + field, "<missing>", "a value")
-    if "type" in node and node["type"] != kind:
-        err(path + ".type", node["type"], json.dumps(kind))
-    for field in ("id", "title"): check_string(node, path, field, True)
-    if isinstance(node.get("id"), str) and not node["id"].strip():
-        err(path + ".id", node["id"], "a non-empty id")
-    if "status" in node and node["status"] not in STATUS:
-        err(path + ".status", node["status"], "one of " + ", ".join(STATUS))
-    check_string(node, path, "description", False)
-    if children and children in node:
-        kids = node[children]
-        if not isinstance(kids, list):
-            err(path + "." + children, kids, "an array of %s objects" % child_kind)
-        else:
-            for i, kid in enumerate(kids):
-                child_check(kid, "%s.%s[%d]" % (path, children, i))
-def subtask(node, path):
-    check(node, "Subtask", path, None, None, None)
-    if not isinstance(node, dict): return
-    if "story_points" not in node: err(path + ".story_points", "<missing>", "a number")
-    elif not is_num(node["story_points"]): err(path + ".story_points", node["story_points"], "a number")
-    if "dependencies" not in node: err(path + ".dependencies", "<missing>", "an array of item ids")
-    elif not isinstance(node["dependencies"], list) or not all(isinstance(d, str) for d in node["dependencies"]):
-        err(path + ".dependencies", node["dependencies"], "an array of item ids")
-    check_string(node, path, "context_scope", False)
-    if "prd_selectors" in node and (not isinstance(node["prd_selectors"], list)
-                                    or not all(isinstance(s, str) for s in node["prd_selectors"])):
-        err(path + ".prd_selectors", node["prd_selectors"], "an array of selector strings")
-def task(node, path): check(node, "Task", path, "subtasks", "Subtask", subtask)
-def milestone(node, path): check(node, "Milestone", path, "tasks", "Task", task)
-def phase(node, path): check(node, "Phase", path, "milestones", "Milestone", milestone)
-try:
-    with open(sys.argv[1], encoding="utf-8") as fh: data = json.load(fh)
-except Exception as exc:
-    print("  %s is not parseable JSON: %s" % (sys.argv[1], exc)); sys.exit(2)
-if not isinstance(data, dict) or "backlog" not in data:
-    err("", type(data).__name__ if data is None or not isinstance(data, (dict, list)) else ("an object without backlog" if isinstance(data, dict) else "a list"),
-        "an object with a backlog array")
-elif not isinstance(data["backlog"], list):
-    err("backlog", data["backlog"], "an array of Phase objects")
-elif not data["backlog"]:
-    err("backlog", "[]", "at least one Phase")
-else:
-    for i, p in enumerate(data["backlog"]): phase(p, "backlog[%d]" % i)
-for line in errors[:200]: print(line)
-if len(errors) > 200: print("  ... and %d more" % (len(errors) - 200))
-sys.exit(1 if errors else 0)
-SCHEMAEOF
-}
-
 # Plain-text (no colour escapes) list of the PRD component files that differ
 # from the session's baseline manifest - for use inside agent prompts.
 _prd_changed_components_plain() {
@@ -4526,6 +4543,10 @@ rebreakdown_finish() {
         return 1
     fi
     _rebreak_retire_prps "$stamp" "${REBREAK_CHANGED_IDS[@]}"
+    # Record which PRD this tree was built for: a later run that finds the PRD
+    # unchanged but the snapshot stale resumes instead of breaking down again.
+    mkdir -p "$SESSION_DIR/rebreakdown"
+    print -r -- "$(hash_prd_content "$PRD_FILE")" > "$SESSION_DIR/rebreakdown/applied-$stamp.txt"
     return 0
 }
 
@@ -4548,6 +4569,49 @@ Then reply with a short summary of what you fixed." \
     tasks_schema_errors "$TASKS_FILE" >/dev/null
 }
 
+# Session for a re-breakdown: FRESH by default. Continuing the original breakdown
+# session stacks the request on top of that session's whole history (the full
+# PRD plus every research tool output) - observed at 245K input tokens before
+# the agent had done anything, followed by immediate compaction. The research
+# is on disk (architecture/); the prompt points at it. REBREAKDOWN_CONTINUE=true
+# restores the old behaviour (same session as the original breakdown).
+# Usage: rebreakdown_session_id <stamp>
+rebreakdown_session_id() {
+    if [[ "${REBREAKDOWN_CONTINUE:-false}" == "true" ]]; then print -r -- "prd-breakdown-${SESSION_DIR:t}"
+    else print -r -- "prd-rebreakdown-${SESSION_DIR:t}-$1"; fi
+}
+
+# The lean evidence set for a re-breakdown, written to <dir> so the agent reads
+# what it needs instead of receiving everything inline:
+#   $REBREAK_PRD_FILE     the current resolved PRD (complete, merged)
+#   $REBREAK_DIFF_FILE    unified diff: PRD at session start -> now
+#   $REBREAK_OUTLINE_FILE every item of the current tree on one line
+# Usage: rebreakdown_evidence <dir>
+rebreakdown_evidence() {
+    local dir=$1
+    mkdir -p "$dir"
+    REBREAK_PRD_FILE="$dir/prd_current.md"
+    resolve_prd_content "$PRD_FILE" > "$REBREAK_PRD_FILE"
+    REBREAK_DIFF_FILE="$dir/prd.diff"
+    if [[ -f "$SESSION_DIR/prd_snapshot.md" ]]; then
+        { diff -u --label 'PRD at session start' "$SESSION_DIR/prd_snapshot.md" --label 'PRD now (current)' "$REBREAK_PRD_FILE" || true; } > "$REBREAK_DIFF_FILE"
+    else
+        : > "$REBREAK_DIFF_FILE"
+    fi
+    REBREAK_OUTLINE_FILE="$dir/tree_outline.txt"
+    jq -r '
+def line(indent; extra; title): "\(indent)\(.id)  [\(.status)]\(extra)  \(title)";
+.backlog[] |
+  line(""; ""; .title),
+  (.milestones[]? |
+    line("  "; ""; .title),
+    (.tasks[]? |
+      line("    "; " (\(.subtasks // [] | length) subtasks)"; .title),
+      (.subtasks[]? |
+        line("      "; " \(.story_points // "?")sp deps=\((.dependencies // []) | join(","))"; .title))))' \
+        "$TASKS_FILE" 2>/dev/null > "$REBREAK_OUTLINE_FILE" || : > "$REBREAK_OUTLINE_FILE"
+}
+
 # User-requested re-breakdown of an in-progress session: the breakdown agent
 # re-creates the affected tasks in place against the CURRENT PRD. Used for
 # prompt choice 1 (PRD changed, session incomplete: why=integrate) and for
@@ -4555,6 +4619,10 @@ Then reply with a short summary of what you fixed." \
 # is replaced by a fresh run on the new tree (its start position is recomputed
 # from the new IDs; the snapshot is refreshed only once the tree is committed).
 # Returns non-zero - nothing committed, tasks.json as before - when rejected.
+# Cost guards: a fresh session (rebreakdown_session_id), a lean prompt (the
+# tree as an outline, the PRD and the full diff on disk, REBREAKDOWN_DIFF_LINES
+# of diff inline) and a hard cap, REBREAKDOWN_PROMPT_MAX_KB, checked before a
+# single token is sent.
 # Usage: rebreakdown_run <why>
 rebreakdown_run() {
     local why=$1
@@ -4567,62 +4635,65 @@ rebreakdown_run() {
     local snapshot="$SESSION_DIR/prd_snapshot.md" prd_changed=false change_txt
     if [[ -f "$snapshot" && "$(sha256sum "$snapshot" | cut -c1-12)" != "$(hash_prd_content "$PRD_FILE")" ]]; then
         prd_changed=true
-        change_txt="The resolved PRD changed after the original breakdown. Unified diff, PRD at session start -> PRD now (first 500 lines; both full documents are on disk - the snapshot is $snapshot):
+    fi
+    rebreakdown_evidence "$rdir/evidence-$stamp"
+    local dlines="${REBREAKDOWN_DIFF_LINES:-400}"
+    if [[ "$prd_changed" == true ]]; then
+        change_txt="The resolved PRD changed after the original breakdown. The unified diff (PRD at session start -> now) is $REBREAK_DIFF_FILE; its first $(wc -l < "$REBREAK_DIFF_FILE") lines are $( (( $(wc -l < "$REBREAK_DIFF_FILE") <= dlines )) && print "inline below" || print "below, the rest in that file" ):
 
-$(diff -u --label 'PRD at session start' "$snapshot" --label 'PRD now (current)' <(resolve_prd_content "$PRD_FILE") | sed -n '1,500p')"
+$(sed -n "1,${dlines}p" "$REBREAK_DIFF_FILE")"
     elif [[ -f "$snapshot" ]]; then
         change_txt="The resolved PRD is identical to the session-start snapshot."
     else
-        change_txt="There is no session-start snapshot on disk to diff against; the PRD below is the current one."
+        change_txt="There is no session-start snapshot on disk to diff against; $REBREAK_PRD_FILE is the current PRD."
     fi
-    local comps; comps=$(_prd_changed_components_plain)
     local counts; counts=$(jq -r '[..|objects|select(.status?)] | group_by(.status) | map("\(.[0].status)=\(length)") | join(" ")' "$TASKS_FILE" 2>/dev/null)
     local why_txt brief_txt=""
     if [[ "$why" == "user" ]]; then
         why_txt="The USER asked for this re-breakdown of the task list (--rebreakdown)."
         [[ "$prd_changed" == true ]] && why_txt+=" The PRD also changed after you produced the original breakdown."
-        [[ -n "$REBREAKDOWN_BRIEF" ]] && brief_txt=$'\n## The user\'s brief\n'"$REBREAKDOWN_BRIEF"$'\n'
+        [[ -n "$REBREAKDOWN_BRIEF" ]] && brief_txt=$'\n## The user'"'"'s brief\n'"$REBREAKDOWN_BRIEF"$'\n'
     else
         why_txt="The PRD changed while this session was being implemented and the user chose to integrate the changes into THIS session (no delta session): the tree must now match the current PRD."
     fi
 
-    local bsid="prd-breakdown-${SESSION_DIR:t}" bprompt
+    local bsid; bsid=$(rebreakdown_session_id "$stamp")
+    local bprompt
     bprompt="[PIPELINE -> BREAKDOWN AGENT] RE-BREAKDOWN OF AN IN-PROGRESS SESSION
 You produced the task list in $TASKS_FILE (session $SESSION_DIR). $why_txt
-Re-create the affected parts of that task list, in place, so the tree matches the CURRENT PRD below while every piece of finished work is kept.
+Re-create the affected parts of that task list, in place, so the tree matches the CURRENT PRD while every piece of finished work is kept.
 
-## Evidence
-- PRD component files that differ from your breakdown's baseline: $comps
-- Your original kickoff prompt: $SESSION_DIR/agents/breakdown-session.prompt.md - your research: $SESSION_DIR/architecture/
+## Evidence on disk (read only what the change touches)
+- Current resolved PRD, complete and merged (every @include is already expanded - never read the source spec files): $REBREAK_PRD_FILE ($(wc -c < "$REBREAK_PRD_FILE") bytes). Its structure index, for prd_selectors - it indexes THAT file, not the old snapshot: $SESSION_DIR/prd_index.txt
+- Full current task tree: $TASKS_FILE. A one-line-per-item outline of it is inline below; read the full definitions only of the items you rewrite.
+- Your earlier research: $SESSION_DIR/architecture/ - reuse it; spawn subagents only for genuinely new ground.
 - Per-item work (PRP.md, research/) lives in $SESSION_DIR/<ID without dots>/. The orchestrator archives the dirs of items you REMOVE and retires the PRP of every item you REWRITE - never touch them yourself.
-- Current PRD structure index (for prd_selectors; it indexes the PRD BELOW, not the old snapshot): $SESSION_DIR/prd_index.txt
 
 ## What changed
 $change_txt
 $brief_txt
-## Current task tree ($counts; file: $TASKS_FILE)
-$(cat "$TASKS_FILE")
-
-## The current resolved PRD (COMPLETE and merged - every @include is already expanded; do not chase includes)
-$PRD_CONTENT
-
-**PRD STRUCTURE INDEX:**
-\`\`\`
-$PRD_INDEX
-\`\`\`
+## Current task tree ($counts): id [status] (story points, dependencies): title
+$(cat "$REBREAK_OUTLINE_FILE")
 
 ## Rules
-1. Write ONLY $TASKS_FILE (in place, with your file-writing tools) and, for genuinely new findings, $SESSION_DIR/architecture/. Never edit the PRD or any companion doc, a PRP, source code, .gitignore or any other tasks.json. Then reply with a short summary: which items you removed, rewrote and added, and why.
+1. Read $REBREAK_PRD_FILE and $TASKS_FILE only where the change touches them, and change $TASKS_FILE SURGICALLY - a python or jq script that removes, inserts or rewrites exactly the affected items - so every untouched item keeps its content byte-for-byte. Never rewrite the whole file from scratch, never output the tree to the conversation. Write nothing else (apart from genuinely new findings in $SESSION_DIR/architecture/): never the PRD or any companion doc, a PRP, source code, .gitignore or any other tasks.json. Then reply with a short summary: which items you removed, rewrote and added, and why.
 2. Statuses are EXACTLY: Planned, Researching, Ready, Implementing, Complete, Failed. There is NO other status (no \"Obsolete\", \"Cancelled\" or \"Skipped\"): a requirement the PRD removed is REMOVED from the tree (its work dir is archived for you), a requirement the PRD changed has its items REWRITTEN, a new requirement gets NEW items with status \"Planned\".
 3. Finished work stays finished. Every Complete item that still matches the PRD keeps its content and its status. Where a change touches COMPLETED work, do not reset it: add the new work as Planned subtasks after it (the completed item keeps its status; the orchestrator closes the parent again once they are done).
 4. In-progress items (Researching / Ready / Implementing) keep their status when their definition is unchanged; an item you rewrite becomes \"Planned\" (its old PRP is retired). A Failed item you keep becomes \"Planned\".
 5. Same schema and rules as your original breakdown (System Prompt): Phase > Milestone > Task > Subtask, positional IDs that reset per parent, full dotted IDs in every reference, dependencies arrays listing every producer, context_scope contracts, prd_selectors taken from the CURRENT index (selectors of removed sections must be gone from every retained item). No dependency, context_scope or prose reference may point at a removed item.
 6. Documentation: keep the Mode A DOCS lines accurate for rewritten subtasks. If the tree already has a final \"Sync changeset-level documentation\" task, update it (new implementing subtasks become its dependencies) instead of adding a second one; add one per your standing rules only when none exists.
-7. Research only what the change needs: spawn subagents for genuinely new ground and reuse $SESSION_DIR/architecture/ for the rest."
+7. Keep the same JSON formatting (two-space indent, key order) so the diff of $TASKS_FILE shows only your intended changes."
 
-    _plog magenta REBREAKDOWN "Asking the breakdown agent ($BREAKDOWN_AGENT, thinking $PRD_BREAKDOWN_THINKING) to re-create the affected tasks in $TASKS_FILE (backup: ${bak#$SESSION_DIR/})..."
+    local think="${PRD_REBREAKDOWN_THINKING:-high}" pkb
+    pkb=$(( $(print -rn -- "$bprompt" | wc -c) / 1024 + 1 ))
+    local maxkb="${REBREAKDOWN_PROMPT_MAX_KB:-64}"
+    if (( pkb > maxkb )); then
+        print -P "%F{red}[REBREAKDOWN]%f prompt is ${pkb}KB (outline $(wc -c < "$REBREAK_OUTLINE_FILE") bytes, ${dlines} diff lines) - above REBREAKDOWN_PROMPT_MAX_KB=$maxkb, so nothing was sent. Raise the cap, or lower REBREAKDOWN_DIFF_LINES."
+        return 1
+    fi
+    _plog magenta REBREAKDOWN "Asking the breakdown agent ($BREAKDOWN_AGENT, thinking $think) to re-create the affected tasks in $TASKS_FILE - fresh session, ${pkb}KB prompt, backup ${bak#$SESSION_DIR/}..."
     PRD_PANE_LABEL="re-breakdown" PRD_PANE_SESSION="$bsid" \
-        run_with_retry_stdin "$bprompt" $BREAKDOWN_AGENT --thinking "$PRD_BREAKDOWN_THINKING" --session-id "$bsid" --system-prompt "$TASK_BREAKDOWN_SYSTEM_PROMPT"
+        run_with_retry_stdin "$bprompt" $BREAKDOWN_AGENT --thinking "$think" --session-id "$bsid" --system-prompt "$TASK_BREAKDOWN_SYSTEM_PROMPT"
     if [[ "$SHUTDOWN_REQUESTED" == "true" ]]; then cp -f "$bak" "$TASKS_FILE"; return 130; fi
     if cmp -s "$bak" "$TASKS_FILE"; then
         print -P "%F{red}[REBREAKDOWN]%f the breakdown agent made no change to $TASKS_FILE - nothing applied (the task tree is as before)."
@@ -4637,12 +4708,26 @@ $PRD_INDEX
         return 1
     fi
     _plog green REBREAKDOWN "Task list re-created. Removed: ${REBREAK_REMOVED_IDS[*]:-none}. Rewritten/new: ${REBREAK_CHANGED_IDS[*]:-none}"
+    # Later supervisor re-breakdowns continue THIS session (it knows the current
+    # tree), not the stale original one.
+    agent_register breakdown "" "$BREAKDOWN_AGENT" "$bsid" "" "" "$bprompt"
     # Only now that the tree matches the PRD does the snapshot become the
     # baseline: PRD-change detection hashes it on the next run.
     if [[ "$prd_changed" == true ]]; then write_resolved_prd "$snapshot"; fi
     await_inflight_commit
     git add "$TASKS_FILE" "$SESSION_DIR" 2>/dev/null
-    git commit -q -m "Re-breakdown: task list rebuilt for the current PRD ($why)" &>/dev/null || true
+    # Never swallow a rejected commit: the staged re-breakdown survives (the next
+    # item commit carries it), but the hook's words must reach the human.
+    local cout
+    if ! cout=$(git commit -q -m "Re-breakdown: task list rebuilt for the current PRD ($why)" 2>&1); then
+        print -P "%F{yellow}[REBREAKDOWN]%f the commit was rejected (the re-breakdown stays staged; the next item commit carries it): ${cout[1,400]//$'\n'/ · }"
+    fi
+    # Last look before the restart: a snapshot that is not the PRD now would make
+    # the next run ask for a breakdown that is already done.
+    if [[ "$prd_changed" == true && "$(hash_prd_content "$snapshot")" != "$(hash_prd_content "$PRD_FILE")" ]]; then
+        print -P "%F{yellow}[REBREAKDOWN]%f the refreshed snapshot does not match the PRD - refreshing it again."
+        write_resolved_prd "$snapshot"
+    fi
     print -P "%F{cyan}[REBREAKDOWN]%f Restarting the pipeline on the new task tree..."
     # Replay the run WITHOUT the re-breakdown flags (and drop them from the
     # environment) so the fresh process recomputes its start position from the
@@ -7432,7 +7517,9 @@ _sup_rebreakdown() {
     local stamp; stamp=$(date +%Y%m%d-%H%M%S)
     local bak="$sup/tasks.before-rebreakdown-$stamp.json"
     cp -f "$TASKS_FILE" "$bak" || return 1
-    local bsid="prd-breakdown-${SESSION_DIR:t}" bprompt
+    rebreakdown_evidence "$sup/evidence-$stamp"
+    local bsid; bsid=$(rebreakdown_session_id "$stamp")
+    local bprompt
     bprompt="[PIPELINE SUPERVISOR -> BREAKDOWN AGENT]
 You produced the task breakdown in $TASKS_FILE. Implementation of $(get_scope_name) $id has failed repeatedly and the pipeline supervisor has concluded that the TASK LIST is the cause, not the implementing agents.
 
@@ -7442,7 +7529,9 @@ $brief
 ## Evidence you can read
 - Supervisor decision: $df
 - The failed item's PRP and research: $dirname/
-- If you no longer have your original context: your kickoff prompt is in $SESSION_DIR/agents/ (breakdown-session.prompt.md), your research in $SESSION_DIR/architecture/, the PRD you decomposed in $SESSION_DIR/prd_snapshot.md.
+- Current resolved PRD (complete, merged) and what changed since the breakdown: $REBREAK_PRD_FILE, $REBREAK_DIFF_FILE
+- One line per item of the current tree: $REBREAK_OUTLINE_FILE; the full definitions are in $TASKS_FILE - read only the items you rewrite
+- This is a fresh session. Your earlier kickoff prompt is in $SESSION_DIR/agents/ (breakdown-session.prompt.md), your research in $SESSION_DIR/architecture/, the PRD you decomposed in $SESSION_DIR/prd_snapshot.md - read what you need.
 
 ## What to do
 Re-create the AFFECTED tasks in $TASKS_FILE, in place, so the work can actually be implemented:
@@ -7450,9 +7539,9 @@ Re-create the AFFECTED tasks in $TASKS_FILE, in place, so the work can actually 
 2. Rewrite, split, re-order or replace the affected items; add a missing prerequisite task if that is the problem. New and rewritten items get status \"Planned\". $id itself must not stay \"Failed\": it is either rewritten (Planned) or replaced.
 3. Update statuses where appropriate (an item your change makes unnecessary may be removed; work that already exists in the codebase may be marked Complete only if you verified it).
 4. Same schema and rules as the original breakdown: full dotted IDs, positional numbering that resets per parent, correct \"dependencies\" arrays (every consumer lists its producers), context_scope contracts, prd_selectors where they were used.
-5. Do NOT edit the PRD or any PRP. Write only $TASKS_FILE.
+5. Change $TASKS_FILE SURGICALLY (a python or jq script editing exactly the affected items) so every untouched item keeps its content byte-for-byte; never rewrite the whole file or output the tree to the conversation. Do NOT edit the PRD or any PRP. Write only $TASKS_FILE.
 Then reply with a short summary: which items changed and why."
-    _plog magenta SUPERVISOR "Asking the breakdown agent ($BREAKDOWN_AGENT) to re-create the tasks affected by $id..."
+    _plog magenta SUPERVISOR "Asking the breakdown agent ($BREAKDOWN_AGENT) to re-create the tasks affected by $id (fresh session)..."
     PRD_PANE_LABEL="re-breakdown ($id)" PRD_PANE_SESSION="$bsid" \
         run_with_retry_stdin "$bprompt" $BREAKDOWN_AGENT --thinking "$PRD_REBREAKDOWN_THINKING" --session-id "$bsid" --system-prompt "$TASK_BREAKDOWN_SYSTEM_PROMPT"
     if [[ "$SHUTDOWN_REQUESTED" == "true" ]]; then

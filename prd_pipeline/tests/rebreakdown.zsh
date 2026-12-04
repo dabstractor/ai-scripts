@@ -109,7 +109,7 @@ stub_breakdown() {
     print -r -- "$text" | grep -q 'hard left turn' && brief=1
     if (( repair )) || print -r -- "$text" | grep -q 'RE-BREAKDOWN OF AN IN-PROGRESS'; then
         RB_N=$(( RB_N + 1 ))
-        print -r -- "REBREAKDOWN call=$RB_N repair=$repair brief=$brief sys=$(print -r -- "$*" | grep -c -- '--system-prompt')" >> "$RB_LOG"
+        print -r -- "REBREAKDOWN call=$RB_N repair=$repair brief=$brief sys=$(print -r -- "$*" | grep -c -- '--system-prompt') sid=$(print -r -- "$*" | grep -oE -- '--session-id [^ ]+' | cut -d' ' -f2) tree=$(print -r -- "$text" | grep -c '"backlog"') prd=$(print -r -- "$text" | grep -c '## The current resolved PRD')" >> "$RB_LOG"
         if [[ "$RB_MODE" == obsolete-always ]] || { [[ "$RB_MODE" == obsolete-once ]] && (( ! repair )); }; then
             _rb_tree '[]'; _rb_obsolete; print -r -- '{"result":"success"}'; return 0
         fi
@@ -205,8 +205,18 @@ grep -q 'REBREAKDOWN.*Asking the breakdown agent (stub_breakdown' "$log" || { ta
 grep -q 'rejects - one repair round' "$log" || fail "b1: the Obsolete tree was not sent back for repair"
 grep -q 'found "Obsolete"' "$log" || fail "b1: the validator report did not quote the defect"
 [[ "$(grep -c '^REBREAKDOWN' "$RB_LOG")" == 2 ]] || fail "b1: expected 2 breakdown calls, got: $(grep -c '^REBREAKDOWN' "$RB_LOG")"
-grep -q '^REBREAKDOWN call=1 repair=0 brief=1 sys=1$' "$RB_LOG" || fail "b1: first call: $(grep '^REBREAKDOWN call=1' "$RB_LOG")"
-grep -q '^REBREAKDOWN call=2 repair=1 brief=0 sys=1$' "$RB_LOG" || fail "b1: repair call: $(grep '^REBREAKDOWN call=2' "$RB_LOG")"
+grep -qE '^REBREAKDOWN call=1 repair=0 brief=1 sys=1 sid=prd-rebreakdown-001_[0-9a-f]{12}-[0-9-]+ tree=0 prd=0$' "$RB_LOG" || fail "b1: first call: $(grep '^REBREAKDOWN call=1' "$RB_LOG")"
+S=$(ls -d "$root"/p1/plan/001_* | head -1)
+sid1=$(grep '^REBREAKDOWN call=1' "$RB_LOG" | sed -E 's/.*sid=([^ ]+).*/\1/'); sid2=$(grep '^REBREAKDOWN call=2' "$RB_LOG" | sed -E 's/.*sid=([^ ]+).*/\1/')
+[[ "$sid1" == "$sid2" ]] || fail "b1: the repair round did not continue the fresh session ($sid1 vs $sid2)"
+grep -q 'fresh session, [0-9]*KB prompt' "$log" || fail "b1: no prompt-size line"   # the full PRD is on disk (prd=0 above); only the capped diff is inline
+kb=$(sed -nE 's/.*fresh session, ([0-9]+)KB prompt.*/\1/p' "$log" | head -1); (( kb > 0 && kb < 64 )) || fail "b1: prompt size ${kb}KB"
+ls "$S"/rebreakdown/evidence-*/prd_current.md "$S"/rebreakdown/evidence-*/prd.diff "$S"/rebreakdown/evidence-*/tree_outline.txt >/dev/null 2>&1 || fail "b1: evidence files missing"
+grep -q 'Feature C' "$S"/rebreakdown/evidence-*/prd.diff || fail "b1: the diff does not show the PRD change"
+grep -q 'P1.M1.T1.S2  \[Planned\] 1sp deps=  Feature B' "$S"/rebreakdown/evidence-*/tree_outline.txt || fail "b1: outline: $(head -3 "$S"/rebreakdown/evidence-*/tree_outline.txt)"
+git -C "$root/p1" log --oneline | grep -q 'Re-breakdown' || fail "b1: no re-breakdown commit"
+[[ "$(cat "$S"/rebreakdown/applied-*.txt)" == "$(cd "$root/p1" && resolved | sha256sum | cut -c1-12)" ]] || fail "b1: applied marker does not record the PRD hash: $(cat "$S"/rebreakdown/applied-*.txt)"
+jq -e --arg f "$(cat "$S/agents/breakdown-session.json")" '.session | startswith("prd-rebreakdown-")' "$S/agents/breakdown-session.json" >/dev/null || fail "b1: the breakdown registry still points at the original session: $(jq -r .session "$S/agents/breakdown-session.json")"
 S=$(ls -d "$root"/p1/plan/001_* | head -1)
 jq -e '.. | objects | select(.status? == "Obsolete")' "$S/tasks.json" >/dev/null && fail "b1: an Obsolete status survived"
 jq -e '[..|objects|select(.id?=="P1.M1.T1.S2" or .id?=="P1.M1.T1.S3")|.status] == ["Complete","Complete"]' "$S/tasks.json" >/dev/null || fail "b1: S2/S3: $(statuses "$S")"
@@ -218,6 +228,17 @@ git -C "$root/p1" log --oneline | grep -q 'Re-breakdown: task list rebuilt for t
 grep -q 'Restarting the pipeline on the new task tree' "$log" || fail "b1: the run did not restart on the new tree"
 [[ "$(grep -c '^impl ' "$RB_LOG")" == 2 ]] || fail "b1: expected S2 and S3 to be implemented after the restart: $(grep '^impl ' "$RB_LOG" | tr '\n' ' ')"
 ok "--rebreakdown: breakdown agent + system prompt + brief, Obsolete repaired once, removed item archived, snapshot refreshed, restarted, S2+S3 done"
+
+# B1b: the size cap refuses to send an oversized prompt - nothing is sent.
+mk_project "$root/p1b" ok
+S=$(ls -d "$root"/p1b/plan/001_* | head -1); cp "$S/tasks.json" "$root/p1b.before.json"
+REBREAKDOWN_PROMPT_MAX_KB=1 run_pipeline ok "" --rebreakdown
+rc=$?; log="$root/log/ok.log"
+(( rc == 1 )) || fail "b1b: expected exit 1 under the cap, got $rc"
+grep -q 'above REBREAKDOWN_PROMPT_MAX_KB=1' "$log" || fail "b1b: no cap message"
+[[ "$(grep -c '^REBREAKDOWN' "$RB_LOG")" == 0 ]] || fail "b1b: the agent was launched despite the cap"
+cmp -s "$root/p1b.before.json" "$S/tasks.json" || fail "b1b: tasks.json changed under the cap"
+ok "REBREAKDOWN_PROMPT_MAX_KB: an oversized prompt is refused before any token is spent"
 
 # B2: a tree that stays invalid -> previous tree restored byte-for-byte, nothing
 # committed, snapshot untouched, exit 1.
@@ -242,11 +263,29 @@ rc=$?; log="$root/log/ok.log"
 grep -q 'How would you like to proceed' "$log" || fail "b3: the PRD-changed question was not asked"
 grep -q 'breakdown agent re-breakdown' "$log" || fail "b3: option 1 is not described as a re-breakdown"
 grep -q 'REBREAKDOWN.*Asking the breakdown agent (stub_breakdown' "$log" || { tail_log "$log"; fail "b3: choice 1 did not reach the breakdown agent"; }
-grep -q '^REBREAKDOWN call=1 repair=0 brief=0 sys=1$' "$RB_LOG" || fail "b3: $(grep '^REBREAKDOWN\|^BREAKDOWN' "$RB_LOG" | tr '\n' ' ')"
+grep -qE '^REBREAKDOWN call=1 repair=0 brief=0 sys=1 sid=prd-rebreakdown-.* tree=0 prd=0$' "$RB_LOG" || fail "b3: $(grep '^REBREAKDOWN\|^BREAKDOWN' "$RB_LOG" | tr '\n' ' ')"
 S=$(ls -d "$root"/p3/plan/001_* | head -1)
 jq -e '[..|objects|select(.id?=="P1.M1.T1.S2" or .id?=="P1.M1.T1.S3")|.status] == ["Complete","Complete"]' "$S/tasks.json" >/dev/null || fail "b3: S2/S3: $(statuses "$S")"
 git -C "$root/p3" log --oneline | grep -q 'Re-breakdown: task list rebuilt for the current PRD (integrate)' || fail "b3: no integrate commit"
 ok "prompt choice 1: the breakdown agent re-breaks, the run restarts and finishes the new items"
+
+# B5: a completed re-breakdown whose snapshot refresh was lost or clobbered: the
+# applied marker (PRD hash) makes the next run refresh the snapshot and resume -
+# no question, no second breakdown.
+mk_project "$root/p5" ok
+S=$(ls -d "$root"/p5/plan/001_* | head -1)
+h=$(cd "$root/p5" && resolved | sha256sum | cut -c1-12)
+mkdir -p "$S/rebreakdown"; print -r -- "$h" > "$S/rebreakdown/applied-test.txt"
+run_pipeline ok ""
+rc=$?; log="$root/log/ok.log"
+(( rc == 0 )) || { tail_log "$log"; fail "b5: exit $rc (expected 0)"; }
+grep -q 'How would you like to proceed' "$log" && fail "b5: asked for a breakdown although the tree was already re-broken for this PRD"
+grep -q 'already re-broken for this exact PRD' "$log" || { tail_log "$log"; fail "b5: no self-heal message"; }
+grep -q '^REBREAKDOWN' "$RB_LOG" && fail "b5: the breakdown agent ran again"
+[[ "$(sha256sum < "$S/prd_snapshot.md" | cut -c1-12)" == "$h" ]] || fail "b5: snapshot not refreshed"
+jq -e '[..|objects|select(.id?=="P1.M1.T1.S2")|.status][0] == "Complete"' "$S/tasks.json" >/dev/null || fail "b5: S2 not implemented after the self-heal"
+git -C "$root/p5" log --oneline | grep -q 'Refresh prd_snapshot after a completed re-breakdown' || fail "b5: no snapshot-refresh commit"
+ok "stale snapshot after a completed re-breakdown: refreshed automatically, no question, no second breakdown"
 
 print -r -- ""
 print -r -- "rebreakdown: all tests passed"

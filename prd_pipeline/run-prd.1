@@ -546,6 +546,27 @@ A rejected re-breakdown restores the previous list and exits 1.
 (optional) tells the agent what is wrong. Env:
 .BR REBREAKDOWN=true ,
 .BR REBREAKDOWN_BRIEF= text .
+.IP
+Cost guards (both re-breakdown paths, the supervisor's included): the agent
+runs in a FRESH session - continuing the original breakdown session stacks
+the request on its whole history (observed at 245K input tokens before the
+agent started) - and receives a lean prompt: a one-line-per-item outline of
+the tree, with the resolved PRD, the full PRD diff and the full
+.B tasks.json
+written under
+.B <session>/rebreakdown/evidence-<stamp>/
+to be read selectively; the agent is told to edit
+.B tasks.json
+surgically. Only the first
+.B REBREAKDOWN_DIFF_LINES
+(default 400) diff lines are inline, and a prompt above
+.B REBREAKDOWN_PROMPT_MAX_KB
+(default 64) is refused before anything is sent.
+.B REBREAKDOWN_CONTINUE=true
+reuses the original breakdown session instead. Thinking level:
+.B PRD_REBREAKDOWN_THINKING
+(default high, or the agent's own
+.BR PI_THINKING ).
 .TP
 .B \-\-adopt\-prd
 For an
