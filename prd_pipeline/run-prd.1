@@ -111,11 +111,16 @@ writes
 .B delta_prd.md
 describing only what changed. If you chose
 .I integrate
-at the PRD-changed prompt, the
-.B AGENT
-updates the existing
+at the PRD-changed prompt (or ran
+.BR \-\-rebreakdown ),
+the
+.B BREAKDOWN_AGENT
+re-creates the affected tasks in the existing
 .B tasks.json
-in place instead.
+in place instead: finished work is kept, requirements the PRD removed leave
+the tree (their work dirs are archived), the PRPs of rewritten items are
+retired, the list is validated against the task schema, and the pipeline
+restarts on the new tree.
 .TP
 .B 4. Task breakdown (\[lq]PHASE 0\[rq])
 Only when the session has no
@@ -527,6 +532,21 @@ If it is incomplete, continue it with the current tasks.
 No effect when the PRD has not changed or no session exists. Env:
 .BR ACCEPT_PRD_CHANGES=true .
 .TP
+.B \-\-rebreakdown
+Re-breakdown: have the
+.B BREAKDOWN_AGENT
+re-create the affected tasks of the CURRENT (in-progress) session's
+.B tasks.json
+in place, against the current PRD - the same remedy the failure supervisor
+has, in your hands, for a task list you consider wrong. Skips the
+PRD-changed prompt. The snapshot is refreshed only once the new list passes
+the task schema and is committed; then the run restarts on the new tree.
+A rejected re-breakdown restores the previous list and exits 1.
+.BI \-\-rebreakdown\-brief= text
+(optional) tells the agent what is wrong. Env:
+.BR REBREAKDOWN=true ,
+.BR REBREAKDOWN_BRIEF= text .
+.TP
 .B \-\-adopt\-prd
 For an
 .I existing
@@ -843,7 +863,12 @@ The PRP is moved to
 and the item goes back to research with the diagnosis as feedback.
 .TP
 .B rebreakdown
-The breakdown agent re-creates the affected tasks in place. PRPs of changed
+The breakdown agent re-creates the affected tasks in place. The new list
+must pass the task schema (one repair round; otherwise the previous list is
+restored and the item is escalated). Work dirs of removed items are archived
+under
+.BR supervisor/removed-<stamp>/ ,
+PRPs of changed
 items are retired, and the pipeline restarts on the new tree. This is limited
 to
 .B SUPERVISOR_REBREAKDOWN_MAX
@@ -1138,16 +1163,22 @@ was given; otherwise the run exits 0 straight away.
 .TP
 .B PRD changed, session incomplete
 The changed component files are listed, then (unless
-.BR \-\-accept\-prd\-changes )
+.BR \-\-accept\-prd\-changes
+or
+.BR \-\-rebreakdown )
 you are asked:
 .RS
 .TP 4
 .B 1
 Integrate: the
-.B AGENT
-updates the current
+.B BREAKDOWN_AGENT
+re-creates the affected tasks in the current
 .B tasks.json
-to reflect the change; the snapshot is refreshed afterwards.
+(a re-breakdown - finished work is kept, requirements the PRD removed leave
+the tree); the snapshot is refreshed and the run restarts on the new tree
+once the new list passed the task schema and is committed. With
+.B \-\-rebreakdown
+the question is skipped.
 .TP
 .B 2
 Finish this session first, then start a delta session for the change
@@ -1404,16 +1435,34 @@ which the script sources at startup.
 .B AGENT
 Default
 .BR piz .
-Research / PRP writing (including background research), mid-session task
-integration (prompt choice 1), post-breakdown file cleanup, and removal of
-validation artifacts.
+Research / PRP writing (including background research), post-breakdown file
+cleanup, and removal of validation artifacts.
 .TP
 .B BREAKDOWN_AGENT
 Default
 .BR pioa .
 Task breakdown (thinking defaults to
-.BR xhigh )
-and delta-PRD generation.
+.BR xhigh ),
+delta-PRD generation, and every re-breakdown of an existing
+.BR tasks.json :
+prompt choice 1,
+.BR \-\-rebreakdown ,
+and the supervisor's
+.I rebreakdown
+remedy. A re-breakdown is validated against the task schema (the rules
+.B tsk
+applies) with one repair round; a rejected file is restored and nothing is
+committed. Work dirs of removed items are archived under
+.BR <session>/rebreakdown/removed-<stamp>/ ,
+the PRPs of rewritten items are retired, and the run restarts on the new tree.
+.TP
+.B REBREAKDOWN
+.B true
+is the same as
+.BR \-\-rebreakdown .
+.B REBREAKDOWN_BRIEF
+is the same as
+.BR \-\-rebreakdown\-brief .
 .TP
 .B IMPL_AGENT
 Default

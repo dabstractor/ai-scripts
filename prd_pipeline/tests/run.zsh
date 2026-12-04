@@ -4,6 +4,7 @@
 #   2. check-gate.zsh orchestration   (stubbed agents, real runner, temp git repo)
 #   3. end-to-end smoke               (the REAL run-prd.sh with stub agents; skipped
 #                                      when tsk/mdsel are not installed)
+#   4. re-breakdown + schema gate     (extracted functions, then the REAL script)
 # Usage: zsh -f tests/run.zsh
 setopt pipefail
 cd "${0:A:h:h}"
@@ -14,6 +15,8 @@ print -r -- "== orchestration tests (tests/check-gate.zsh) =="
 zsh -f tests/check-gate.zsh 2>&1 | grep -E '^(FAIL|check-gate)' || rc=1
 print -r -- "== restore_tasks_json clobber regression (tests/restore-clobber.zsh) =="
 zsh -f tests/restore-clobber.zsh 2>&1 | grep -E '^(ok|FAIL|restore-clobber)' || rc=1
+print -r -- "== mid-session re-breakdown + schema gate (tests/rebreakdown.zsh) =="
+zsh -f tests/rebreakdown.zsh 2>&1 | grep -E '^(ok|FAIL|rebreakdown)' || rc=1
 print -r -- "== end-to-end smoke (tests/smoke-e2e.zsh) =="
 zsh -f tests/smoke-e2e.zsh 2>&1 | grep -E '^(ok|FAIL|smoke)' || rc=1
 print -r -- ""
