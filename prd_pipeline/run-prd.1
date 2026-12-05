@@ -294,7 +294,8 @@ Examples:
 .B run-prd.sh task next
 (next actionable item),
 .B run-prd.sh task next-failed \-\-retry
-(reset the next Failed item to Planned),
+(reset the next Failed item at any scope to Planned; an escalated item is
+handed back for one intentional retry),
 .B run-prd.sh task update P1.M2.T1.S3 Complete
 (set a status by hand).
 .TP
@@ -930,6 +931,29 @@ optionally write
 .B supervisor/HUMAN_NOTES.md
 (handed to the supervisor and to the implementing agent), then run
 .BR "prd task next\-failed \-\-retry && prd" .
+.PP
+An escalation is a durable block, not an interruption. While
+.B supervisor/ESCALATION.md
+exists, every pipeline run skips the item without launching an agent, waking
+a supervisor or writing a new decision \- however often the pipeline is
+restarted, and whatever
+.B tasks.json
+says (the item is kept Failed). It is never replayed as a mid-flight RESUME.
+.B prd task next\-failed \-\-retry
+resets the item (at any scope: the command finds Failed phases, milestones and
+tasks too, which
+.B tsk next\-failed
+alone does not) and moves the escalation to
+.BR supervisor/ESCALATION.resolved.md .
+The next run then dispatches exactly ONE intentional retry whose prompt
+carries that escalation and
+.BR HUMAN_NOTES.md ,
+and says what the notes authorize: an allowance they state explicitly (one
+more run of a gate whose budget was spent, a named protected runner) replaces
+that limit for the attempt; with no notes nothing beyond the PRP is granted.
+Once dispatched the escalation is archived under
+.B supervisor/escalations/
+and a restart mid-retry is an ordinary interruption again.
 .SS Dependents
 An item is never implemented while any of its dependencies is not Complete.
 At task, milestone and phase scope, the dependencies of every subtask inside
@@ -1239,7 +1263,11 @@ A session is
 when its
 .B tasks.json
 has no item in Planned, Researching, Ready or Implementing (Failed counts as
-terminal).
+terminal). An item with an open escalation
+.RB ( supervisor/ESCALATION.md )
+is skipped by every run \- never dispatched, never re\-escalated \- until
+.B prd task next\-failed \-\-retry
+hands it back; see SUPERVISOR above.
 .PP
 Task statuses, managed by
 .BR tsk (1):
@@ -1922,7 +1950,12 @@ Graceful: the current item finishes (or is rolled back to a resumable
 state), background research is stopped, and the run exits 0.
 .TP
 .B Second Ctrl+C
-Kills the current agent and background research immediately; exits 130.
+Kills the current agent and background research immediately and exits; an
+in-flight background commit is left orphaned to land on its own. The shell
+SIGKILLs itself (a plain
+.B exit
+cannot interrupt a shutdown that is already waiting on that commit), so a
+parent shell sees 137 rather than 130.
 .PP
 Either way, re-running the same command resumes. Items marked Complete on
 disk but never committed are committed on the next run.
@@ -1945,8 +1978,9 @@ invalid prompt choice, unknown option, nested run) or a
 Validation agent killed by its watchdog (other non-zero validation exit codes
 are passed through the same way).
 .TP
-.B 130
-Forced exit (second Ctrl+C).
+.B 137
+Forced exit (second Ctrl+C); self-inflicted SIGKILL, see
+.B INTERRUPTING .
 .
 .SH EXAMPLES
 .TP
@@ -1991,7 +2025,8 @@ Bring an existing codebase under the pipeline after writing its PRD.
 Progress summary of the active task file.
 .TP
 .B prd task next\-failed \-\-retry
-Reset the next Failed item to Planned, then re-run
+Reset the next Failed item to Planned (any scope) and hand an escalated item
+back, then re-run
 .BR prd .
 .TP
 .B IMPL_AGENT=pizr prd

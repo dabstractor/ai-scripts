@@ -17,6 +17,10 @@ print -r -- "== orchestration tests (tests/check-gate.zsh) =="
 zsh -f tests/check-gate.zsh 2>&1 | grep -E '^(FAIL|check-gate)' || rc=1
 print -r -- "== restore_tasks_json clobber regression (tests/restore-clobber.zsh) =="
 zsh -f tests/restore-clobber.zsh 2>&1 | grep -E '^(ok|FAIL|restore-clobber)' || rc=1
+print -r -- "== escalation across restarts (tests/escalation-resume.zsh) =="
+zsh -f tests/escalation-resume.zsh 2>&1 | grep -E '^(ok|FAIL|escalation-resume)' || rc=1
+print -r -- "== forced exit regression (tests/forced-exit.zsh) =="
+zsh -f tests/forced-exit.zsh 2>&1 | grep -E '^(ok|FAIL|forced-exit)' || rc=1
 print -r -- "== mid-session re-breakdown + schema gate (tests/rebreakdown.zsh) =="
 zsh -f tests/rebreakdown.zsh 2>&1 | grep -E '^(ok|FAIL|rebreakdown)' || rc=1
 print -r -- "== end-to-end smoke (tests/smoke-e2e.zsh) =="

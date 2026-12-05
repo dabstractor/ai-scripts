@@ -97,6 +97,9 @@ FAILURE HANDLING  (see the manual: FAILURE SUPERVISOR)
                                           [SUPERVISOR_HALT_ON_ESCALATE=false]
                          Escalations always write <item>/supervisor/ESCALATION.md
                          and ping Mattermost when MATTERMOST_WEBHOOK_URL is set.
+                         An open ESCALATION.md blocks the item across restarts (no agent
+                         launch, no new escalation) until `prd task next-failed --retry`
+                         hands it back for ONE intentional retry.
       --no-escalate-chat  escalation: don't open an interactive pi chat on the
                          supervisor's own session in a tmux window (drop-in
                          diagnosis chat)              [SUPERVISOR_ESCALATE_CHAT=true]
@@ -227,7 +230,8 @@ EXAMPLES
   prd task status                       combined summary (main + every bugfix session)
   prd checks                            what the project's checks resolve to
   prd checks report                     what ran / was deferred / is unverified
-  prd task next-failed --retry          reset next Failed item, then run `prd`
+  prd task next-failed --retry          reset next Failed item (any scope); hand an
+                                         escalated item back, then run `prd`
   IMPL_AGENT=pizr FIX_TIMEOUT=21600 prd per-run overrides
   IMPL_AGENT='PI_PROVIDER=openai-codex-2 PI_THINKING=low pioa' prd
 
@@ -312,6 +316,106 @@ unalias python3 2>/dev/null || true
 
 # --- 2. Subcommands ---
 
+# --- Open escalations -------------------------------------------------------
+# An escalation (the supervisor's "escalate" remedy) is a DURABLE BLOCK on its
+# item, never an interruption. <item>/supervisor/ holds its state:
+#   ESCALATION.md                      open: the item waits on a maintainer. No
+#                                      pipeline run launches an agent for it,
+#                                      wakes a supervisor for it or writes a
+#                                      new decision/ESCALATION.md - however
+#                                      often the pipeline is restarted and
+#                                      whatever tasks.json says. (A Failed
+#                                      item used to be walked again by every
+#                                      new run and sent back into its session
+#                                      as a mid-flight RESUME: the agent
+#                                      re-reported the same blocker and each
+#                                      restart raised a duplicate escalation.)
+#   ESCALATION.resolved.md             a maintainer handed the item back with
+#                                      `prd task next-failed --retry`: the
+#                                      NEXT dispatch is ONE intentional retry
+#                                      that carries this escalation and
+#                                      HUMAN_NOTES.md.
+#   escalations/<stamp>-ESCALATION.md  history: kept, never replayed.
+_prd_escalation_open()     { [[ -s "$1/supervisor/ESCALATION.md" ]] }
+_prd_escalation_resolved() { [[ -s "$1/supervisor/ESCALATION.resolved.md" ]] }
+
+# Move an item's pending/open escalation(s) into history (<label>: why).
+# Usage: _prd_escalation_archive <item-dir> <label>
+_prd_escalation_archive() {
+    local sdir="$1/supervisor" label=$2 f
+    [[ -d "$sdir" ]] || return 1
+    local moved=1
+    for f in "$sdir/ESCALATION.resolved.md" "$sdir/ESCALATION.md"; do
+        [[ -s "$f" ]] || continue
+        _prd_escalation_move "$f" "$label" && moved=0
+    done
+    return $moved
+}
+
+# Move one escalation file into <item>/supervisor/escalations/ under a unique
+# <stamp>-<label>[-n]-ESCALATION.md name. rc 0 when moved.
+# Usage: _prd_escalation_move <file> <label>
+_prd_escalation_move() {
+    local f=$1 label=$2 sdir="${1:h}" dest n=0
+    mkdir -p "$sdir/escalations"
+    dest="$sdir/escalations/$(date +%Y%m%d-%H%M%S)-$label-ESCALATION.md"
+    while [[ -e "$dest" ]]; do dest="$sdir/escalations/$(date +%Y%m%d-%H%M%S)-$label-$((++n))-ESCALATION.md"; done
+    mv -f "$f" "$dest"
+}
+
+# Hand an escalated item back to the pipeline (what `prd task next-failed
+# --retry` does for the item it resets): the open escalation becomes resolved -
+# kept verbatim - and the next pipeline run dispatches exactly one intentional
+# retry for the item. rc 0 when there was an open escalation.
+# Usage: _prd_escalation_hand_back <item-dir>
+_prd_escalation_hand_back() {
+    local sdir="$1/supervisor"
+    _prd_escalation_open "$1" || return 1
+    # One handed-back escalation can be pending; an older unclaimed one is history.
+    [[ -s "$sdir/ESCALATION.resolved.md" ]] && _prd_escalation_move "$sdir/ESCALATION.resolved.md" superseded
+    mv -f "$sdir/ESCALATION.md" "$sdir/ESCALATION.resolved.md"
+    return 0
+}
+
+# `prd task next-failed [--retry]` at EVERY scope, with the escalation hand-back.
+# tsk's own next-failed only scans SUBTASKS for Failed, so at phase/milestone/
+# task scope it answered "No failed tasks found." for an item the pipeline had
+# just escalated - the documented resume (prd task next-failed --retry && prd)
+# could never hand such an item back. tsk runs first (unchanged for subtasks);
+# when it found nothing, the first Failed item at any level stands in. With
+# --retry that item is reset to Planned and, when its escalation is open,
+# handed back. Stdout: what tsk printed, plus the reset and the hand-back.
+# Usage: _prd_task_next_failed next-failed [--retry]      (TASKS_FILE is set)
+_prd_task_next_failed() {
+    local out rc id
+    out=$(tsk -f "$TASKS_FILE" "$@" 2>&1); rc=$?
+    out=$(print -r -- "$out" | sed $'s/\x1b\\[[0-9;]*m//g')
+    local retry=false
+    [[ " $* " == *" --retry "* ]] && retry=true
+    if [[ "$out" == *"No failed tasks found."* ]]; then
+        id=$(jq -r '
+          def walk: (select(.status? == "Failed") | .id // empty),
+                    ((.milestones // [])[] | walk), ((.tasks // [])[] | walk), ((.subtasks // [])[] | walk);
+          (.backlog // [])[] | walk' "$TASKS_FILE" 2>/dev/null | head -1)
+        [[ -n "$id" ]] || { print -r -- "$out"; return $rc }
+        if [[ "$retry" == true ]]; then
+            tsk -f "$TASKS_FILE" update "$id" Planned || return $?
+            out="Reset $id from Failed to Planned for retry"
+        else
+            out="{\"context\":\"CURRENT_FOCUS\",\"id\":\"$id\",\"status\":\"Failed\",\"note\":\"not a subtask: tsk next-failed only lists failed subtasks; --retry resets this item\"}"
+        fi
+    elif [[ "$retry" == true ]]; then
+        id=$(print -r -- "$out" | sed -nE 's/^Reset (.+) from Failed to Planned for retry$/\1/p' | tail -1)
+    fi
+    [[ -n "$out" ]] && print -r -- "$out"
+    [[ "$retry" == true && -n "$id" ]] || return 0
+    local idir="${TASKS_FILE:h:A}/${id//./}"
+    _prd_escalation_hand_back "$idir" || return 0
+    print -r -- "Escalation of $id marked resolved: $idir/supervisor/ESCALATION.resolved.md"
+    print -r -- "The next \`prd\` run dispatches ONE intentional retry for $id and hands the agent that escalation plus $idir/supervisor/HUMAN_NOTES.md (write your guidance there first, if any)."
+    return 0
+}
+
 # Alias 'status' -> 'task' for git muscle memory (git status / prd status)
 [[ "$1" == "status" ]] && set -- task "${@:2}"
 
@@ -319,8 +423,13 @@ unalias python3 2>/dev/null || true
 if [[ "$1" == "task" ]]; then
     shift  # Remove 'task' from arguments
 
+    # `prd task -f <file> next-failed [--retry]`: route through the pipeline's
+    # own handler below (the escalation hand-back), every other -f goes straight
+    # to tsk.
+    if [[ "$1" == "-f" && "$3" == "next-failed" ]]; then
+        TASKS_FILE="$2"; shift 2
     # Check for -f override - if provided, pass through directly to tsk
-    if [[ "$1" == "-f" ]]; then
+    elif [[ "$1" == "-f" ]]; then
         exec tsk "$@"
     fi
 
@@ -352,10 +461,12 @@ if [[ "$1" == "task" ]]; then
         [[ "$actionable" != "0" ]]
     }
 
-    SESSION_DIR=$(get_latest_session)
-    if [[ -z "$SESSION_DIR" ]]; then
-        print -P "%F{red}[ERROR]%f No session found in $PLAN_DIR"
-        exit 1
+    if [[ -z "$TASKS_FILE" ]]; then
+        SESSION_DIR=$(get_latest_session)
+        if [[ -z "$SESSION_DIR" ]]; then
+            print -P "%F{red}[ERROR]%f No session found in $PLAN_DIR"
+            exit 1
+        fi
     fi
 
     # --- Combined status view: main session + EVERY bugfix session ---
@@ -396,6 +507,10 @@ if [[ "$1" == "task" ]]; then
         exit $_st_rc
     fi
 
+    # -f <file> next-failed: the file is already known; no session selection.
+    if [[ -n "$TASKS_FILE" ]]; then
+        :
+    else
     TASKS_FILE=""
 
     # Priority 1: Always use latest bugfix session if it exists (regardless of task status)
@@ -415,6 +530,13 @@ if [[ "$1" == "task" ]]; then
             exit 1
         fi
         print -P "%F{cyan}[prd task]%f Using main tasks: $(basename "$SESSION_DIR")/tasks.json" >&2
+    fi
+    fi  # end of the session selection (skipped for -f <file> next-failed)
+
+    # next-failed: the pipeline's handler (every scope + escalation hand-back)
+    if [[ "${1:-}" == "next-failed" ]]; then
+        _prd_task_next_failed "$@"
+        exit $?
     fi
 
     # Run tsk with the correct tasks file
@@ -3395,6 +3517,14 @@ SHUTDOWN_REQUESTED=false
 FORCE_SHUTDOWN=false
 CURRENT_CMD_PID=""
 
+# Non-blocking exit cleanup, shared by the EXIT trap (_exit_await_commit) and
+# the forced-shutdown path in handle_sigint. Idempotent.
+_prd_exit_cleanup() {
+    prd_pane_cleanup_all   # close agent panes first; nothing watches them anymore
+    [[ -n "$PRD_PROTECT_TMP" ]] && rm -rf "$PRD_PROTECT_TMP"
+    return 0
+}
+
 handle_sigint() {
     if [[ "$SHUTDOWN_REQUESTED" == "true" ]]; then
         print -P "\n%F{red}[ABORT]%f Second interrupt received. Forcing immediate exit..."
@@ -3402,7 +3532,17 @@ handle_sigint() {
         # Force kill current command and background research
         [[ -n "$CURRENT_CMD_PID" ]] && kill -9 $CURRENT_CMD_PID 2>/dev/null
         [[ -n "$RESEARCH_PID" ]] && kill -9 $RESEARCH_PID 2>/dev/null
-        exit 130
+        _prd_exit_cleanup
+        # NOT `exit 130`. If the shell is already inside its EXIT trap — the
+        # HALT path's `smart_commit; exit 1`, whose trap polls a background
+        # commit for up to COMMIT_AWAIT_MAX — zsh's `exit` is a silent no-op:
+        # zexit() bails on its already-exiting guard, this handler aborts at
+        # `exit`, and control falls straight back into the trap's poll loop, so
+        # every further Ctrl+C just reprinted the line above (observed
+        # 2026-12-05, zsh 5.9.2: ~30 presses, the pane had to be killed). Only a
+        # signal gets out of there. The in-flight commit is left orphaned, as
+        # _exit_await_commit has always specified for a forced shutdown.
+        kill -9 $$
     else
         print -P "\n%F{yellow}[SHUTDOWN]%f Graceful shutdown requested. Will exit after current item completes."
         print -P "%F{yellow}[SHUTDOWN]%f Press Ctrl+C again to force immediate exit."
@@ -4578,6 +4718,13 @@ _rebreak_retire_prps() {
             print -P "%F{cyan}[REBREAKDOWN]%f retired the stale PRP of rewritten item $cid"
         fi
         rm -f "$cdir/.issue_retry_count" "$cdir/issue_feedback.md" 2>/dev/null
+        # A rewritten item is new work: an escalation of the OLD item (open or
+        # handed back) must not block it forever. It is kept as history.
+        if _prd_escalation_open "$cdir" || _prd_escalation_resolved "$cdir"; then
+            mkdir -p "$cdir/supervisor"
+            _prd_escalation_archive "$cdir" rebreakdown >/dev/null
+            print -P "%F{cyan}[REBREAKDOWN]%f retired the escalation of rewritten item $cid (it described the old item; kept in supervisor/escalations/)"
+        fi
         tsk -f "$TASKS_FILE" update "$cid" Planned &>/dev/null </dev/null
     done
 }
@@ -7548,6 +7695,10 @@ _sup_escalate() {
 
     quarantine_item_work "$id" "$dirname" "escalated: $class"
 
+    # An earlier escalation of this item (handed back, then failed again) is
+    # history, not something to overwrite: keep it next to the decisions.
+    _prd_escalation_archive "$dirname" superseded >/dev/null
+
     local esc="$sdir/ESCALATION.md"
     cat > "$esc" <<ESC_EOF
 # ESCALATION — $id needs a human
@@ -7582,10 +7733,15 @@ ${declared:-(no other item depends on $id)}
 $( if [[ -n "$ITEM_FAIL_CHECKS" && -f "$ITEM_FAIL_CHECKS" ]]; then head -c 6000 "$ITEM_FAIL_CHECKS"; else print -r -- "(no required check failed; see the supervisor decision above)"; fi )
 
 ## To resume
+Until then, every pipeline run leaves this item blocked: no agent is launched for it and no new
+escalation is raised, however often the pipeline is restarted.
 1. Fix what is described above.
-2. Optional: write guidance for the agents into \`$sdir/HUMAN_NOTES.md\` (it is handed to
-   the supervisor and to the implementing agent, and overrides the PRP where they conflict).
-3. \`prd task next-failed --retry && prd\`
+2. Recommended: write the resolution for the agents into \`$sdir/HUMAN_NOTES.md\` - it is handed to
+   the implementing agent of the retry below (authoritative; it overrides the PRP where they
+   conflict), so state any run you authorize explicitly (e.g. "one more full gate run on runner X").
+3. \`prd task next-failed --retry && prd\` - hands the item back: the next run dispatches exactly ONE
+   intentional retry with this escalation and your notes attached (this file is kept as
+   ESCALATION.resolved.md until that retry launches, then archived under supervisor/escalations/).
 4. If spec files changed during the escalation chat (you authorized the supervisor to
    edit them), re-hash the baseline first: \`prd --accept-prd-changes\`
 ESC_EOF
@@ -7735,9 +7891,13 @@ Then reply with a short summary: which items changed and why."
 # This block says what a resume means - fix the named gate, then every
 # remaining gate, and stop only for a genuinely NEW blocker - and where things
 # stand (tree, PRP, rounds).
-# Usage: _completion_framing <id> <dirname> <lead sentence(s): what cut the run short>
+# Usage: _completion_framing <id> <dirname> <lead sentence(s): what cut the run short> [<where the earlier work is>]
+# The optional 4th argument replaces the "partial work is in the working tree"
+# line - false after an escalation, which sets the work aside (see
+# _prd_retry_after_escalation_prompt).
 _completion_framing() {
     local id=$1 dirname=$2 lead=$3 rounds
+    local tree=${4:-"Your partial work from the earlier attempt is in the working tree exactly as you left it (inspect it with git status / git diff; it was not stashed unless you stashed it yourself). Build on it; do not start over."}
     if (( ITEM_SUP_ROUND > 0 )); then
         rounds="Supervisor round $ITEM_SUP_ROUND of $SUPERVISOR_MAX_ROUNDS for this item."
     else
@@ -7748,9 +7908,39 @@ _completion_framing() {
 FINISH THE WHOLE JOB - do not stop at the first fix. Fix the gate described above, then continue through EVERY remaining step of the PRP's validation loop until the item is complete: all focused tests, the full coverage gate, any required browser or manual checks, lint, typecheck, schema diff. Do not stop after the first fix to report progress. Only stop when either (a) every PRP gate is green and you emit the completion protocol, or (b) you hit a genuinely new blocker that the guidance above does not cover - in that case report exactly that blocker.
 
 Where things stand:
-- Your partial work from the earlier attempt is in the working tree exactly as you left it (inspect it with git status / git diff; it was not stashed unless you stashed it yourself). Build on it; do not start over.
+- $tree
 - PRP: $dirname/PRP.md
 - $rounds Stopping without naming a NEW blocker consumes a round."
+}
+
+# The prompt of the ONE intentional retry a maintainer handed back (see
+# _prd_escalation_hand_back). It is an AUTHORIZED new attempt, not a replayed
+# interruption: the agent gets the escalation it stopped on, the maintainer's
+# resolution (supervisor/HUMAN_NOTES.md, authoritative) and an explicit
+# statement of what that resolution allows - an allowance the notes grant (one
+# more run of a gate whose budget was spent, a named protected runner) replaces
+# exactly that limit for this attempt; with no notes, nothing beyond the PRP is
+# granted and a standing blocker must be reported again, not re-run around.
+# Usage: _prd_retry_after_escalation_prompt <id> <dirname>
+_prd_retry_after_escalation_prompt() {
+    local id=$1 dirname=$2 sdir="$2/supervisor" esc="" resolution tree
+    [[ -s "$sdir/ESCALATION.resolved.md" ]] && esc=$(cat "$sdir/ESCALATION.resolved.md")
+    if [[ -s "$sdir/HUMAN_NOTES.md" ]]; then
+        resolution="The maintainer's written resolution is the GUIDANCE FROM THE HUMAN OPERATOR block below. It is authoritative: it overrides the PRP (and any project rule file the notes name) where they conflict. An allowance it states explicitly - ONE more run of a gate whose attempt budget was spent, a named protected runner, a waived step - is AUTHORIZED for this attempt and replaces exactly that limit. Do not infer any allowance the notes do not state."
+    else
+        resolution="The maintainer handed this item back WITHOUT written guidance (no $sdir/HUMAN_NOTES.md). Nothing beyond the PRP's existing limits is authorized. If the blocker described above still stands, do NOT repeat the approach that exhausted the budget: report {\"result\":\"issue\",\"message\":\"...\"} again at once and say exactly what you need."
+    fi
+    tree="Your earlier attempt's work is NOT in the working tree: it was set aside when the item was escalated. Reuse it (see the set-aside note below) only where it is sound."
+    [[ -s "$sdir/quarantine_refs" ]] || tree="The escalation set nothing of the earlier attempt aside; start from the PRP and your own earlier notes in this session."
+    print -r -- "[PIPELINE ORCHESTRATOR - RETRY AFTER ESCALATION] $(_completion_framing "$id" "$dirname" "Your previous run of this item ended in an ESCALATION: you stopped on a blocker and the pipeline handed the item to a maintainer. The maintainer has now reviewed that escalation and explicitly handed the item back for ONE intentional retry. This is not an interrupted run being replayed - it is a new, authorized attempt, continuing in this same session." "$tree")
+
+## The escalation the maintainer resolved
+${esc:-(the resolved escalation file is missing)}
+
+## What the resolution authorizes
+$resolution$(_item_context_notes "$dirname")
+
+When the work is complete and its tests pass, end with exactly {\"result\":\"success\"}; if you are genuinely blocked by something the resolution does not cover, end with {\"result\":\"issue\",\"message\":\"...\"} and explain."
 }
 
 # True when implementation session <sid> already has at least one model turn on
@@ -8060,6 +8250,30 @@ _execute_item_attempt() {
         return 0
     fi
 
+    # An OPEN ESCALATION is a durable block, not an interruption. From the
+    # moment _sup_escalate wrote supervisor/ESCALATION.md the item waits on a
+    # maintainer until one hands it back with `prd task next-failed --retry` -
+    # across every pipeline restart, whatever tasks.json says. It used to be
+    # walked like any non-Complete item: flipped to Implementing and, because
+    # prd-impl-<item> has session history, sent back into that session as a
+    # mid-flight RESUME "with all the original rules" - so the agent re-reported
+    # the same spent budget and every restart bought a supervisor round and a
+    # duplicate escalation for the one blocker. Nothing is launched, woken or
+    # written here; the HALT gate after the loop still reports it as Failed.
+    if _prd_escalation_open "$dirname"; then
+        local _esc_summary
+        _esc_summary=$(sed -n '/^## What happened$/{n;p;}' "$dirname/supervisor/ESCALATION.md" 2>/dev/null | head -1 | cut -c1-220)
+        if [[ "$current_status" != "Failed" ]]; then
+            # tasks.json was edited around the hand-back: the escalation still owns the item.
+            print -P "%F{yellow}[ESCALATED]%f $id is $current_status in tasks.json but its escalation is still open - restoring Failed (hand it back with: prd task next-failed --retry)"
+            run_with_retry tsk_cmd update "$id" Failed
+        fi
+        print -P "\n%F{yellow}[ESCALATED]%f $id is waiting on a maintainer - not dispatching ($dirname/supervisor/ESCALATION.md)."
+        print -P "%F{yellow}[ESCALATED]%f   ${_esc_summary//%/%%}"
+        print -P "%F{yellow}[ESCALATED]%f   Pipeline restarts leave it blocked and raise no new escalation. To resume: fix the cause, optionally write $dirname/supervisor/HUMAN_NOTES.md, then: prd task next-failed --retry && prd"
+        return 0
+    fi
+
     # Dependency gate: never implement a consumer before its producers.
     # (See check_dependencies_satisfied for rationale.) rc 3 propagates to
     # handle_item_result, which counts it toward the halt streak.
@@ -8185,13 +8399,22 @@ $issue_feedback
     local impl_agent="${SUP_IMPL_AGENT:-$IMPL_AGENT}"
     local impl_sid="${SUP_IMPL_SESSION:-prd-impl-$(basename "$dirname")}"
     local impl_prompt="$SUP_IMPL_PROMPT"
+    # A maintainer handed this item back after an escalation: ONE intentional
+    # retry that carries the escalation and their notes - never the stale
+    # interruption framing below ("cut off mid-flight; all the original rules
+    # still apply"), which is exactly what the agent had already stopped on.
+    if [[ -z "$impl_prompt" ]] && _prd_escalation_resolved "$dirname"; then
+        print -P "%F{cyan}[RETRY]%f $id: a maintainer handed this item back after an escalation - dispatching ONE intentional retry with that escalation and HUMAN_NOTES.md."
+        impl_prompt="$(_prd_retry_after_escalation_prompt "$id" "$dirname")"
+        # History from here on: a restart mid-retry is an ordinary interruption.
+        _prd_escalation_archive "$dirname" dispatched
     # Restart resume: the item is Implementing and its prd-impl-<item> session
     # already has history (the pipeline was restarted mid-item). The session id
     # below is the same one, so the agent IS resumed - but with the
     # fresh-dispatch prompt it would start over and discard the in-progress work
     # (a session lost 55 minutes on one item that way). Send the
     # finish-the-job framing instead.
-    if [[ -z "$impl_prompt" ]] && _impl_session_has_history "$impl_sid"; then
+    elif [[ -z "$impl_prompt" ]] && _impl_session_has_history "$impl_sid"; then
         print -P "%F{cyan}[RESUME]%f $id: implementation session $impl_sid has prior history (restart mid-item) - resuming it with the finish-the-job framing instead of a fresh dispatch."
         impl_prompt="[PIPELINE ORCHESTRATOR - RESUME] $(_completion_framing "$id" "$dirname" "Your previous run of this item was cut off while you were mid-flight: the pipeline was restarted (or the item re-dispatched) while you were working. You are RESUMING that run in this same session, not starting over. Re-orient from the working tree (git status / git diff) and from your own earlier notes in this session; whatever gate you had reached is yours to finish.")$(_item_context_notes "$dirname")
 
@@ -8289,7 +8512,7 @@ When the work is complete and its tests pass, end with exactly {\"result\":\"suc
             print -P "%F{red}[TIMEOUT]%f that subprocess may STILL BE RUNNING AS AN ORPHAN — find & kill it (e.g. pkill -f nvim)."
             print -P "%F{cyan}[TIMEOUT]%f Resume the stuck session to inspect/recover:  pi --resume $impl_sid"
             print -P "%F{cyan}[TIMEOUT]%f Partial work is preserved in the working tree. Marking $id Failed (not auto-retried);"
-            print -P "%F{cyan}[TIMEOUT]%f after fixing the root cause, retry via:  tsk -f \"$TASKS_FILE\" next-failed --retry"
+            print -P "%F{cyan}[TIMEOUT]%f after fixing the root cause, retry via:  prd task next-failed --retry && prd"
             _item_fail_note "$dirname" watchdog "Killed by the wall-clock watchdog after ${SUP_IMPL_TIMEOUT:-$IMPL_TIMEOUT}s (exit 124). Session $impl_sid is resumable; partial work is in the working tree." "$agent_output_file"
             CURRENT_PROCESSING_STATUS="Failed"
             restore_tasks_json "Failed"
@@ -9733,13 +9956,14 @@ launch_commit_async() {
 
 # On exit, never abandon an in-flight background commit — the staged work would
 # be lost. Blocks until stagecoach finishes (or the retry loop falls back to a
-# plain git commit). Skipped only on a FORCED shutdown (second Ctrl+C), where the
-# user explicitly asked for immediate exit; the background commit is then left
-# orphaned and lands on its own if it can. (exec does NOT trigger EXIT, so
-# await_inflight_commit is also called explicitly before every exec "$0".)
+# plain git commit). A FORCED shutdown (second Ctrl+C) normally never reaches
+# this trap: handle_sigint does the cleanup itself and SIGKILLs the shell,
+# because `exit` cannot break out of a trap that is already running (see the
+# comment there). The background commit is then left orphaned and lands on its
+# own if it can. (exec does NOT trigger EXIT, so await_inflight_commit is also
+# called explicitly before every exec "$0".)
 _exit_await_commit() {
-    prd_pane_cleanup_all   # close agent panes first; nothing watches them anymore
-    [[ -n "$PRD_PROTECT_TMP" ]] && rm -rf "$PRD_PROTECT_TMP"
+    _prd_exit_cleanup
     [[ "$FORCE_SHUTDOWN" == "true" ]] && return 0
     await_inflight_commit
 }
@@ -10280,7 +10504,18 @@ if [[ "$SKIP_EXECUTION_LOOP" != "true" ]]; then
         print -P "%F{red}[HALT]%f Validation will not run on top of known failures."
         print -P "%F{red}[HALT]%f Failed items:"
         jq -r '[.. | objects | select(.status? == "Failed")] | .[] | "  - \(.id // "?")  \(.title // "")"' "$TASKS_FILE" 2>/dev/null | head -20
-        print -P "%F{cyan}[HALT]%f Fix the root cause, then retry a failed item with:  tsk -f \"$TASKS_FILE\" next-failed --retry"
+        # Items held by an OPEN escalation wait on a maintainer, not on a re-run:
+        # every restart skips them until `prd task next-failed --retry` hands them back.
+        _halt_held=()
+        for _halt_id in $(jq -r '[.. | objects | select(.status? == "Failed")] | .[] | .id // empty' "$TASKS_FILE" 2>/dev/null); do
+            _prd_escalation_open "$SESSION_DIR/${_halt_id//./}" && _halt_held+=("$_halt_id")
+        done
+        if (( ${#_halt_held} )); then
+            print -P "%F{red}[HALT]%f Waiting on a maintainer (open escalation, not re-run by restarts): ${(j:, :)_halt_held}."
+            print -P "%F{red}[HALT]%f   Fix the cause, write <item>/supervisor/HUMAN_NOTES.md if the retry needs guidance, then hand it back:"
+            print -P "%F{red}[HALT]%f   prd task next-failed --retry && prd   (one intentional retry with the escalation and your notes attached)"
+        fi
+        print -P "%F{cyan}[HALT]%f Fix the root cause, then retry a failed item with:  prd task next-failed --retry && prd"
         [[ -n "$RESEARCH_PID" ]] && kill -TERM "$RESEARCH_PID" 2>/dev/null
         print -P "%F{blue}[GIT]%f Persisting current state before halt..."
         smart_commit
