@@ -2572,6 +2572,12 @@ COMMIT_FIX_TIMEOUT="${COMMIT_FIX_TIMEOUT:-3600}"
 # exit is never lost.
 COMMIT_BG_PID=""
 COMMIT_BG_LOG=""
+# Result of the last await_inflight_commit, for the commit-before-dispatch
+# guard (_item_baseline_capture): none (nothing was in flight) | landed (HEAD
+# advanced) | skipped (process ended, nothing staged) | failed (process ended,
+# its work STILL STAGED - the next dispatch is on a dirty tree) | running (the
+# wait budget ran out while it was still alive).
+COMMIT_BG_OUTCOME="none"
 # Hook-failure routing state, set inside the background commit subshell by
 # run_commit_with_retry and read by supervise_commit_failure when the budget
 # is exhausted. COMMIT_HOOK_LAST is the verbose cause line of the most recent
@@ -6421,6 +6427,22 @@ _quarantine_pathspec() {  # sets reply=(pathspec...)
 _item_baseline_capture() {
     ITEM_BASE_DIRTY=()
     git rev-parse --git-dir &>/dev/null || return 0
+    # Commit-before-dispatch guard. An item's commit is launched in the
+    # BACKGROUND (launch_commit_async), so "item done" never meant "item
+    # committed". This runs at the top of every execute_item: hold the next
+    # dispatch until the previous commit has landed - INCLUDING a hook-rejection
+    # fix round (await_inflight_commit grows its wait budget to cover the whole
+    # bounded loop) - so the next agent never starts on a tree that is still
+    # being committed or repaired, and the baseline below never records the
+    # previous item's work as pre-existing dirt. Then make sure every status
+    # the previous item wrote has reached HEAD.
+    await_inflight_commit
+    _persist_uncommitted_statuses
+    if [[ "$COMMIT_BG_OUTCOME" == "failed" ]]; then
+        print -P "%F{red}[GIT]%f WARNING: dispatching onto a dirty tree - the previous item's commit could not be landed and its work is still staged (it rides the next commit; a clean-tree check may object to it)."
+    elif [[ "$COMMIT_BG_OUTCOME" == "running" ]]; then
+        print -P "%F{red}[GIT]%f WARNING: the previous item's commit is STILL running after the wait budget (a fix agent may be editing the tree). Dispatching anyway."
+    fi
     local f
     local -a reply
     _quarantine_pathspec
@@ -6428,6 +6450,33 @@ _item_baseline_capture() {
         ITEM_BASE_DIRTY+=("$f")
     done < <(git ls-files -z --modified --others --deleted --exclude-standard -- "${reply[@]}" 2>/dev/null)
     return 0
+}
+
+# A finished item's status must reach HEAD with the item's OWN commit. The
+# orchestrator rebuilds tasks.json from HEAD between attempts
+# (restore_tasks_json), so a Complete (or Failed) that only the working tree
+# knows is silently undone by the next checkout or by a restart - finished work
+# reopened (a session needed a manual repair commit for P3.M3.T1). smart_commit
+# stages tasks.json with `git add -A`, so the status rides the item's commit
+# whenever that commit lands; this is the belt for when it did not (pipeline
+# killed with the commit in flight, hook rejection, stagecoach gave up): persist
+# the status on its own before anything can revert it.
+_persist_uncommitted_statuses() {
+    git rev-parse --git-dir &>/dev/null || return 0
+    [[ -f "$TASKS_FILE" ]] && jq empty "$TASKS_FILE" 2>/dev/null || return 0
+    local head_json list
+    head_json=$(git show "HEAD:$TASKS_FILE" 2>/dev/null) || return 0
+    print -r -- "$head_json" | jq empty 2>/dev/null || return 0
+    list=$(jq -r --argjson head "$head_json" '
+        ($head | [.. | objects | select(.id?)] | map({key: .id, value: .status}) | from_entries) as $h
+        | [.. | objects | select(.id? and (.status? == "Complete" or .status? == "Failed"))
+           | select($h[.id] != .status) | .id] | unique | .[]' "$TASKS_FILE" 2>/dev/null) || return 0
+    [[ -n "$list" ]] || return 0
+    local -a pending=("${(@f)list}")
+    print -P "%F{yellow}[GIT]%f Item status on disk but not in HEAD (its item commit did not carry $TASKS_FILE): ${pending[*]} - committing the status now."
+    git add "$TASKS_FILE" 2>/dev/null
+    git commit -q -m "Pipeline: persist item status the item commit did not carry (${pending[*]})" -- "$TASKS_FILE" &>/dev/null \
+        || print -P "%F{red}[GIT]%f Could not commit $TASKS_FILE (hook rejection or index busy); the status stays in the working tree and rides the next commit."
 }
 
 # Move the failed attempt's changes out of the working tree into a ref.
@@ -6488,6 +6537,7 @@ _item_context_notes() {
 
 # --- Failure supervisor -----------------------------------------------------
 ITEM_FAIL_KIND=""       # set by _execute_item_attempt next to every failure exit
+ITEM_SUP_ROUND=0         # supervisor interventions consumed by the current item (execute_item); read by _completion_framing
 ITEM_FAIL_DETAIL=""
 ITEM_FAIL_LOG=""
 SUP_ACTION=""
@@ -7622,12 +7672,50 @@ Then reply with a short summary: which items changed and why."
 # Same contract as before (rc 0 done · 1 Failed · 2 legacy issue-retry ·
 # 3 dependency-blocked · 130 interrupted); see handle_item_result.
 # Usage: execute_item <id> <dirname> <phase_num> <ms_num> <task_num> <subtask_num>
+# "Finish the whole job" framing, shared by every path that sends an
+# implementation agent BACK into a session that already worked on the item
+# (supervisor retry_same, hang restart, pipeline restart). A resumed agent that
+# is only told about the last failure fixes that one thing and stops at the
+# next gate: correct diagnosis, item not finished, a supervisor round burned.
+# This block says what a resume means - fix the named gate, then every
+# remaining gate, and stop only for a genuinely NEW blocker - and where things
+# stand (tree, PRP, rounds).
+# Usage: _completion_framing <id> <dirname> <lead sentence(s): what cut the run short>
+_completion_framing() {
+    local id=$1 dirname=$2 lead=$3 rounds
+    if (( ITEM_SUP_ROUND > 0 )); then
+        rounds="Supervisor round $ITEM_SUP_ROUND of $SUPERVISOR_MAX_ROUNDS for this item."
+    else
+        rounds="No supervisor round has been consumed for this item yet (it has $SUPERVISOR_MAX_ROUNDS before a human is woken)."
+    fi
+    print -r -- "$lead
+
+FINISH THE WHOLE JOB - do not stop at the first fix. Fix the gate described above, then continue through EVERY remaining step of the PRP's validation loop until the item is complete: all focused tests, the full coverage gate, any required browser or manual checks, lint, typecheck, schema diff. Do not stop after the first fix to report progress. Only stop when either (a) every PRP gate is green and you emit the completion protocol, or (b) you hit a genuinely new blocker that the guidance above does not cover - in that case report exactly that blocker.
+
+Where things stand:
+- Your partial work from the earlier attempt is in the working tree exactly as you left it (inspect it with git status / git diff; it was not stashed unless you stashed it yourself). Build on it; do not start over.
+- PRP: $dirname/PRP.md
+- $rounds Stopping without naming a NEW blocker consumes a round."
+}
+
+# True when implementation session <sid> already has at least one model turn on
+# record - the prd-impl-<item> session of an item that was mid-flight when the
+# pipeline was restarted. Re-dispatching such an item with the fresh-dispatch
+# prompt makes the agent start over and discards that work.
+_impl_session_has_history() {
+    local f
+    f=$(_sup_session_file "$1") || return 1
+    [[ -n "$f" && -s "$f" ]] || return 1
+    grep -qE '"role"[[:space:]]*:[[:space:]]*"(assistant|user)"' "$f" 2>/dev/null || (( $(wc -l < "$f") >= 3 ))
+}
+
 execute_item() {
     local id=$1 dirname=$2
     local rc round=0 df guidance prp_note new_agent tree_note
     local cur_agent="" cur_sid=""     # agent/session in use after a retry_fresh (sticky across rounds)
     _sup_reset_overrides
     SUP_DECISION_FILE=""
+    ITEM_SUP_ROUND=0
     _item_baseline_capture
     while true; do
         ITEM_FAIL_KIND=""
@@ -7647,6 +7735,7 @@ execute_item() {
             return $rc
         fi
         (( round++ ))
+        ITEM_SUP_ROUND=$round
         if (( round > SUPERVISOR_MAX_ROUNDS )); then
             _plog red SUPERVISOR "$id is still failing after $SUPERVISOR_MAX_ROUNDS supervisor interventions — escalating."
             _sup_escalate "$id" "$dirname" "Still failing after $SUPERVISOR_MAX_ROUNDS supervisor interventions in this run (last failure: ${ITEM_FAIL_KIND:-unknown} — ${ITEM_FAIL_DETAIL:-n/a})."
@@ -7690,7 +7779,9 @@ execute_item() {
 
 $guidance$prp_note
 
-Continue the implementation of the PRP ($dirname/PRP.md) from the CURRENT state of the working tree — inspect it first, do not start over. All the original rules still apply except where this message says otherwise. When the work is complete and its tests pass, end with exactly {\"result\":\"success\"}; if you are genuinely blocked, end with {\"result\":\"issue\",\"message\":\"...\"} and explain."
+$(_completion_framing "$id" "$dirname" "Your earlier attempt stopped at one gate. The supervisor's guidance above explains that gate.")$(_item_context_notes "$dirname")
+
+All the original rules still apply except where this message says otherwise. When the work is complete and its tests pass, end with exactly {\"result\":\"success\"}; if you are genuinely blocked, end with {\"result\":\"issue\",\"message\":\"...\"} and explain."
                     _plog cyan SUPERVISOR "Resuming the same agent on $id with the supervisor's guidance."
                 else
                     tree_note="The previous attempt's partial work is still in the working tree: inspect it (git status / git diff) and keep only what is sound."
@@ -8039,6 +8130,18 @@ $issue_feedback
     local impl_agent="${SUP_IMPL_AGENT:-$IMPL_AGENT}"
     local impl_sid="${SUP_IMPL_SESSION:-prd-impl-$(basename "$dirname")}"
     local impl_prompt="$SUP_IMPL_PROMPT"
+    # Restart resume: the item is Implementing and its prd-impl-<item> session
+    # already has history (the pipeline was restarted mid-item). The session id
+    # below is the same one, so the agent IS resumed - but with the
+    # fresh-dispatch prompt it would start over and discard the in-progress work
+    # (a session lost 55 minutes on one item that way). Send the
+    # finish-the-job framing instead.
+    if [[ -z "$impl_prompt" ]] && _impl_session_has_history "$impl_sid"; then
+        print -P "%F{cyan}[RESUME]%f $id: implementation session $impl_sid has prior history (restart mid-item) - resuming it with the finish-the-job framing instead of a fresh dispatch."
+        impl_prompt="[PIPELINE ORCHESTRATOR - RESUME] $(_completion_framing "$id" "$dirname" "Your previous run of this item was cut off while you were mid-flight: the pipeline was restarted (or the item re-dispatched) while you were working. You are RESUMING that run in this same session, not starting over. Re-orient from the working tree (git status / git diff) and from your own earlier notes in this session; whatever gate you had reached is yours to finish.")$(_item_context_notes "$dirname")
+
+All the original rules still apply. When the work is complete and its tests pass, end with exactly {\"result\":\"success\"}; if you are genuinely blocked, end with {\"result\":\"issue\",\"message\":\"...\"} and explain."
+    fi
     [[ -z "$impl_prompt" ]] && impl_prompt="$PRP_EXECUTE_PROMPT Execute the PRP for $(get_scope_name) $id. The PRP file is located at: $dirname/PRP.md. READ IT NOW.$(_item_context_notes "$dirname")"
     local hang_restarts=0
 
@@ -8088,7 +8191,9 @@ $issue_feedback
             print -P "%F{cyan}[HANG]%f Resuming $id in the same session with the supervisor's guidance (restart $hang_restarts/$HANG_RESTART_MAX)."
             impl_prompt="$(_hang_resume_note "$GUARD_NOTE")
 
-You are executing the PRP for $(get_scope_name) $id ($dirname/PRP.md). When the work is complete and its tests pass, end with exactly {\"result\":\"success\"}; if you are genuinely blocked, end with {\"result\":\"issue\",\"message\":\"...\"} and explain."
+$(_completion_framing "$id" "$dirname" "Your previous run of this item was stopped as stuck at whatever gate it had reached; the supervisor's note above says why. You are resuming this same session - that gate, and every one after it, is yours to finish.")
+
+When the work is complete and its tests pass, end with exactly {\"result\":\"success\"}; if you are genuinely blocked, end with {\"result\":\"issue\",\"message\":\"...\"} and explain."
             continue
         fi
         if [[ -n "$GUARD_OUTCOME" && "$SHUTDOWN_REQUESTED" != "true" ]]; then
@@ -9485,6 +9590,7 @@ run_commit_with_retry() {
 # when the script ends is never lost). Also called before the bug-hunt stage's
 # direct `git commit`s and before re-exec, for the same reason.
 await_inflight_commit() {
+    COMMIT_BG_OUTCOME="none"
     [[ -z "$COMMIT_BG_PID" ]] && return 0
     if kill -0 "$COMMIT_BG_PID" 2>/dev/null; then
         print -P "%F{blue}[GIT]%f Waiting for in-flight background commit (PID $COMMIT_BG_PID) to finish..."
@@ -9495,25 +9601,49 @@ await_inflight_commit() {
         # the commit itself had landed). Poll pid liveness with a bounded
         # budget, then judge success by git evidence — HEAD advanced past the
         # pre-launch COMMIT_BG_BASE — not an exit code we may never collect.
-        local _aw=0
+        #
+        # COMMIT_AWAIT_MAX budgets an ORDINARY run (message generation plus the
+        # transient retries). A hook-rejection FIX ROUND is a different animal:
+        # the subshell re-invokes the implementation agent, bounded by
+        # COMMIT_FIX_TIMEOUT per round x COMMIT_HOOK_FIX_MAX rounds, and that
+        # agent is editing the tree while it runs. Once a fix round has started
+        # the budget grows to cover that whole bounded loop: the next dispatch
+        # must not land on a tree a fix agent is rewriting, and the rejected
+        # item must not be treated as done while its commit is still open.
+        local _aw=0 _budget=${COMMIT_AWAIT_MAX:-3600} _fix_seen=0
         while kill -0 "$COMMIT_BG_PID" 2>/dev/null; do
-            if (( ++_aw > ${COMMIT_AWAIT_MAX:-3600} )); then
-                print -P "%F{red}[GIT]%f Background commit (PID $COMMIT_BG_PID) still alive after ${COMMIT_AWAIT_MAX:-3600}s; proceeding anyway. Log tail:"
+            if (( ! _fix_seen )) && grep -q 'Fix round' "$COMMIT_BG_LOG" 2>/dev/null; then
+                _fix_seen=1
+                _budget=$(( _budget + COMMIT_HOOK_FIX_MAX * COMMIT_FIX_TIMEOUT ))
+                print -P "%F{yellow}[GIT]%f The commit was rejected by a git hook and its fix round is running in the background (bounded: $COMMIT_HOOK_FIX_MAX round(s) x ${COMMIT_FIX_TIMEOUT}s). Holding until it lands or gives up."
+            fi
+            if (( ++_aw > _budget )); then
+                print -P "%F{red}[GIT]%f Background commit (PID $COMMIT_BG_PID) still alive after ${_aw}s; proceeding anyway. Log tail:"
                 [[ -f "$COMMIT_BG_LOG" ]] && tail -n 20 "$COMMIT_BG_LOG" 2>/dev/null
                 break
             fi
             sleep 1
         done
-        local _head
-        _head=$(git rev-parse HEAD 2>/dev/null)
-        if [[ -n "$COMMIT_BG_BASE" && "$_head" != "$COMMIT_BG_BASE" ]]; then
-            print -P "%F{green}[GIT]%f Background commit completed (PID $COMMIT_BG_PID)."
-        elif kill -0 "$COMMIT_BG_PID" 2>/dev/null; then
-            :  # timed out while still running; already reported above
-        else
-            print -P "%F{yellow}[GIT]%f Background commit process ended without landing a new commit (PID $COMMIT_BG_PID; nothing staged or commit skipped). Log tail:"
-            [[ -f "$COMMIT_BG_LOG" ]] && tail -n 20 "$COMMIT_BG_LOG" 2>/dev/null
-        fi
+    fi
+    # Judge by git evidence — HEAD advanced past the pre-launch COMMIT_BG_BASE —
+    # whether we just waited or the subshell had already exited before this
+    # call. COMMIT_BG_OUTCOME records the verdict for the commit-before-dispatch
+    # guard (_item_baseline_capture): 'failed' means the previous item's work
+    # is STILL STAGED and the next dispatch lands on a dirty tree.
+    local _head
+    _head=$(git rev-parse HEAD 2>/dev/null)
+    if kill -0 "$COMMIT_BG_PID" 2>/dev/null; then
+        COMMIT_BG_OUTCOME="running"   # timed out while still running; already reported above
+    elif [[ -n "$COMMIT_BG_BASE" && "$_head" != "$COMMIT_BG_BASE" ]]; then
+        COMMIT_BG_OUTCOME="landed"
+        print -P "%F{green}[GIT]%f Background commit completed (PID $COMMIT_BG_PID)."
+    elif git diff --staged --quiet 2>/dev/null; then
+        COMMIT_BG_OUTCOME="skipped"   # nothing to commit (exit 2) or nothing was staged
+        print -P "%F{yellow}[GIT]%f Background commit process ended without a new commit (PID $COMMIT_BG_PID; nothing staged)."
+    else
+        COMMIT_BG_OUTCOME="failed"
+        print -P "%F{red}[GIT]%f Background commit process ended WITHOUT a commit and its work is STILL STAGED (PID $COMMIT_BG_PID). It rides the next smart_commit. Log tail:"
+        [[ -f "$COMMIT_BG_LOG" ]] && tail -n 20 "$COMMIT_BG_LOG" 2>/dev/null
     fi
     COMMIT_BG_PID=""
     [[ -f "$COMMIT_BG_LOG" ]] && rm -f "$COMMIT_BG_LOG"
