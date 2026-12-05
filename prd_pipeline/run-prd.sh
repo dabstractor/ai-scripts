@@ -81,10 +81,12 @@ SESSIONS  (plan/NNN_hash/ - one per PRD version)
                          PRD-changed prompt and restarts on the new tree.
                          Optional brief for the agent: --rebreakdown-brief=TEXT
                          Cost: FRESH agent session (the original breakdown session is
-                         200K+ tokens of history); lean prompt (tree outline, PRD and
-                         full diff on disk) refused above REBREAKDOWN_PROMPT_MAX_KB;
-                         REBREAKDOWN_DIFF_LINES of diff inline; REBREAKDOWN_CONTINUE=true
-                         reuses the original session. Thinking: PRD_REBREAKDOWN_THINKING
+                         200K+ tokens of history); full PRD + full diff inline, tree as
+                         an outline (item definitions read only when rewritten); refused
+                         above REBREAKDOWN_PROMPT_MAX_KB=160 = the "too big for one
+                         request" tripwire (split the PRD). REBREAKDOWN_DIFF_LINES>0 caps
+                         the diff; REBREAKDOWN_CONTINUE=true reuses the original session.
+                         Thinking: PRD_REBREAKDOWN_THINKING
                                                            [REBREAKDOWN, REBREAKDOWN_BRIEF]
 
 FAILURE HANDLING  (see the manual: FAILURE SUPERVISOR)
@@ -206,6 +208,9 @@ PROJECT CHECKS  (run by the ORCHESTRATOR after each agent exits; see the manual)
 
 INTERACTIVE PROMPTS
   PRD changed + session incomplete:  1 re-breakdown (breakdown agent) | 2 finish, then delta | 3 ignore
+                         (no question when no breakdown can be needed: a completed
+                         re-breakdown recorded this PRD, the manifest is already current,
+                         or the diff is whitespace/table padding only - snapshot refreshed)
   Session complete + PRD unchanged:  "Start bug hunt / validation? [Y/n]"
                                      only y/Y continues; Enter = no.
 
@@ -2322,6 +2327,16 @@ sys.exit(1 if errors else 0)
 SCHEMAEOF
 }
 
+# True when <a> and <b> differ in nothing but whitespace and Markdown table
+# padding (column widths, separator dashes, blank lines, trailing spaces): a
+# formatting-only PRD edit no task can depend on. Anything else (a word, a
+# bullet marker, emphasis) counts as substantive - deliberately conservative.
+# Usage: _prd_diff_is_formatting_only <a> <b>
+_prd_diff_is_formatting_only() {
+    local sedprog='s/[[:space:]]+/ /g; s/ *\| */|/g; /^[[:space:]]*\|[-: |]*$/s/-{3,}/---/g; s/ $//; /^[[:space:]]*$/d'
+    cmp -s <(sed -E "$sedprog" "$1") <(sed -E "$sedprog" "$2")
+}
+
 # Find all existing sessions
 # Returns: Space-separated list of session directory names, sorted
 get_all_sessions() {
@@ -3060,13 +3075,27 @@ elif [[ -f "$PRD_FILE" ]]; then
             # the snapshot is stale - a lost or clobbered refresh must never cost
             # another breakdown. Refresh and continue, unless an explicit
             # --rebreakdown asks for one or the tree no longer passes the schema.
-            _rb_applied=$(ls -t "$CURRENT_SESSION_DIR"/rebreakdown/applied-*.txt(N) 2>/dev/null | head -1)
-            if [[ "$REBREAKDOWN" != "true" && -n "$_rb_applied" && "$(<"$_rb_applied")" == "$(hash_prd_content "$PRD_FILE")" ]] \
-               && tasks_schema_errors "$CURRENT_SESSION_DIR/tasks.json" >/dev/null; then
-                print -P "%F{green}[SESSION]%f The task list was already re-broken for this exact PRD ($(basename "$_rb_applied")) - only the snapshot was stale. Refreshing it; no new breakdown."
+            # Three cases cannot need a breakdown: (a) a completed re-breakdown
+            # recorded this exact PRD; (b) the manifest already records every
+            # component file as it is now, so only the snapshot refresh was lost;
+            # (c) snapshot and PRD differ in whitespace/table padding only. In
+            # each, refresh the snapshot and resume - never send an agent to
+            # integrate a change that does not exist - unless an explicit
+            # --rebreakdown asks for one or the tree fails the schema.
+            _rb_applied=("$CURRENT_SESSION_DIR"/rebreakdown/applied-*.txt(N))
+            _rb_reason=""
+            if (( ${#_rb_applied} )) && [[ "$(<"${_rb_applied[-1]}")" == "$(hash_prd_content "$PRD_FILE")" ]]; then
+                _rb_reason="The task list was already re-broken for this exact PRD ($(basename "${_rb_applied[-1]}")) - only the snapshot was stale"
+            elif [[ -f "$CURRENT_SESSION_DIR/prd_manifest.txt" && "$(_prd_changed_components_plain "$CURRENT_SESSION_DIR")" == "(none)" ]]; then
+                _rb_reason="The manifest already records every PRD component as it is now - only the snapshot refresh was lost"
+            elif [[ -f "$CURRENT_SESSION_DIR/prd_snapshot.md" ]] && _prd_diff_is_formatting_only "$CURRENT_SESSION_DIR/prd_snapshot.md" <(resolve_prd_content "$PRD_FILE"); then
+                _rb_reason="The PRD differs from the snapshot in whitespace and table padding only"
+            fi
+            if [[ -n "$_rb_reason" && "$REBREAKDOWN" != "true" ]] && tasks_schema_errors "$CURRENT_SESSION_DIR/tasks.json" >/dev/null; then
+                print -P "%F{green}[SESSION]%f $_rb_reason. Refreshing the snapshot; no new breakdown."
                 write_resolved_prd "$CURRENT_SESSION_DIR/prd_snapshot.md"
                 git add "$CURRENT_SESSION_DIR/prd_snapshot.md" "$CURRENT_SESSION_DIR/prd_manifest.txt" 2>/dev/null
-                git commit -q -m "Refresh prd_snapshot after a completed re-breakdown" &>/dev/null || true
+                git commit -q -m "Refresh prd_snapshot (stale; no breakdown needed)" &>/dev/null || true
             elif [[ "$REBREAKDOWN" == "true" ]]; then
                 # The user already chose: rebuild the tree here - no delta session, no question.
                 INTEGRATE_CHANGES=true
@@ -4426,7 +4455,7 @@ EOF
 # from the session's baseline manifest - for use inside agent prompts.
 _prd_changed_components_plain() {
     collect_prd_includes
-    local manifest="$SESSION_DIR/prd_manifest.txt" p rel cur h
+    local manifest="${1:-$SESSION_DIR}/prd_manifest.txt" p rel cur h
     local -a out=()
     if [[ -f "$manifest" ]]; then
         local -A base=()
@@ -4637,11 +4666,15 @@ rebreakdown_run() {
         prd_changed=true
     fi
     rebreakdown_evidence "$rdir/evidence-$stamp"
-    local dlines="${REBREAKDOWN_DIFF_LINES:-400}"
+    # The breakdown must see the whole diff: one request that carries all of it
+    # is one cache write plus cache hits; a capped prompt plus piecemeal reads
+    # costs the same tokens and more round trips. REBREAKDOWN_DIFF_LINES > 0 caps.
+    local dlines="${REBREAKDOWN_DIFF_LINES:-0}" diff_inline
+    if (( dlines > 0 )); then diff_inline=$(sed -n "1,${dlines}p" "$REBREAK_DIFF_FILE"); else diff_inline=$(cat "$REBREAK_DIFF_FILE"); fi
     if [[ "$prd_changed" == true ]]; then
-        change_txt="The resolved PRD changed after the original breakdown. The unified diff (PRD at session start -> now) is $REBREAK_DIFF_FILE; its first $(wc -l < "$REBREAK_DIFF_FILE") lines are $( (( $(wc -l < "$REBREAK_DIFF_FILE") <= dlines )) && print "inline below" || print "below, the rest in that file" ):
+        change_txt="The resolved PRD changed after the original breakdown. Unified diff, PRD at session start -> now ($(wc -l < "$REBREAK_DIFF_FILE") lines; also at $REBREAK_DIFF_FILE):
 
-$(sed -n "1,${dlines}p" "$REBREAK_DIFF_FILE")"
+$diff_inline"
     elif [[ -f "$snapshot" ]]; then
         change_txt="The resolved PRD is identical to the session-start snapshot."
     else
@@ -4664,7 +4697,7 @@ You produced the task list in $TASKS_FILE (session $SESSION_DIR). $why_txt
 Re-create the affected parts of that task list, in place, so the tree matches the CURRENT PRD while every piece of finished work is kept.
 
 ## Evidence on disk (read only what the change touches)
-- Current resolved PRD, complete and merged (every @include is already expanded - never read the source spec files): $REBREAK_PRD_FILE ($(wc -c < "$REBREAK_PRD_FILE") bytes). Its structure index, for prd_selectors - it indexes THAT file, not the old snapshot: $SESSION_DIR/prd_index.txt
+- The current resolved PRD, complete and merged (every @include already expanded - never read the source spec files), is inline below; its file is $REBREAK_PRD_FILE and its structure index for prd_selectors - indexing THAT text, not the old snapshot - is $SESSION_DIR/prd_index.txt.
 - Full current task tree: $TASKS_FILE. A one-line-per-item outline of it is inline below; read the full definitions only of the items you rewrite.
 - Your earlier research: $SESSION_DIR/architecture/ - reuse it; spawn subagents only for genuinely new ground.
 - Per-item work (PRP.md, research/) lives in $SESSION_DIR/<ID without dots>/. The orchestrator archives the dirs of items you REMOVE and retires the PRP of every item you REWRITE - never touch them yourself.
@@ -4675,8 +4708,11 @@ $brief_txt
 ## Current task tree ($counts): id [status] (story points, dependencies): title
 $(cat "$REBREAK_OUTLINE_FILE")
 
+## The current resolved PRD (complete, merged)
+$(cat "$REBREAK_PRD_FILE")
+
 ## Rules
-1. Read $REBREAK_PRD_FILE and $TASKS_FILE only where the change touches them, and change $TASKS_FILE SURGICALLY - a python or jq script that removes, inserts or rewrites exactly the affected items - so every untouched item keeps its content byte-for-byte. Never rewrite the whole file from scratch, never output the tree to the conversation. Write nothing else (apart from genuinely new findings in $SESSION_DIR/architecture/): never the PRD or any companion doc, a PRP, source code, .gitignore or any other tasks.json. Then reply with a short summary: which items you removed, rewrote and added, and why.
+1. The PRD and the diff are inline above - do not re-read them from disk. Change $TASKS_FILE SURGICALLY - a python or jq script that removes, inserts or rewrites exactly the affected items - so every untouched item keeps its content byte-for-byte. Never rewrite the whole file from scratch, never output the tree to the conversation. Write nothing else (apart from genuinely new findings in $SESSION_DIR/architecture/): never the PRD or any companion doc, a PRP, source code, .gitignore or any other tasks.json. Then reply with a short summary: which items you removed, rewrote and added, and why.
 2. Statuses are EXACTLY: Planned, Researching, Ready, Implementing, Complete, Failed. There is NO other status (no \"Obsolete\", \"Cancelled\" or \"Skipped\"): a requirement the PRD removed is REMOVED from the tree (its work dir is archived for you), a requirement the PRD changed has its items REWRITTEN, a new requirement gets NEW items with status \"Planned\".
 3. Finished work stays finished. Every Complete item that still matches the PRD keeps its content and its status. Where a change touches COMPLETED work, do not reset it: add the new work as Planned subtasks after it (the completed item keeps its status; the orchestrator closes the parent again once they are done).
 4. In-progress items (Researching / Ready / Implementing) keep their status when their definition is unchanged; an item you rewrite becomes \"Planned\" (its old PRP is retired). A Failed item you keep becomes \"Planned\".
@@ -4686,9 +4722,9 @@ $(cat "$REBREAK_OUTLINE_FILE")
 
     local think="${PRD_REBREAKDOWN_THINKING:-high}" pkb
     pkb=$(( $(print -rn -- "$bprompt" | wc -c) / 1024 + 1 ))
-    local maxkb="${REBREAKDOWN_PROMPT_MAX_KB:-64}"
+    local maxkb="${REBREAKDOWN_PROMPT_MAX_KB:-160}"
     if (( pkb > maxkb )); then
-        print -P "%F{red}[REBREAKDOWN]%f prompt is ${pkb}KB (outline $(wc -c < "$REBREAK_OUTLINE_FILE") bytes, ${dlines} diff lines) - above REBREAKDOWN_PROMPT_MAX_KB=$maxkb, so nothing was sent. Raise the cap, or lower REBREAKDOWN_DIFF_LINES."
+        print -P "%F{red}[REBREAKDOWN]%f prompt is ${pkb}KB (PRD $(wc -c < "$REBREAK_PRD_FILE") bytes, diff $(wc -c < "$REBREAK_DIFF_FILE") bytes, outline $(wc -c < "$REBREAK_OUTLINE_FILE") bytes) - above REBREAKDOWN_PROMPT_MAX_KB=$maxkb, so nothing was sent. This is the \"too big for one request\" tripwire: split the PRD (companion docs / a delta session) so each breakdown fits, or raise the cap knowingly."
         return 1
     fi
     _plog magenta REBREAKDOWN "Asking the breakdown agent ($BREAKDOWN_AGENT, thinking $think) to re-create the affected tasks in $TASKS_FILE - fresh session, ${pkb}KB prompt, backup ${bak#$SESSION_DIR/}..."
@@ -4696,8 +4732,20 @@ $(cat "$REBREAK_OUTLINE_FILE")
         run_with_retry_stdin "$bprompt" $BREAKDOWN_AGENT --thinking "$think" --session-id "$bsid" --system-prompt "$TASK_BREAKDOWN_SYSTEM_PROMPT"
     if [[ "$SHUTDOWN_REQUESTED" == "true" ]]; then cp -f "$bak" "$TASKS_FILE"; return 130; fi
     if cmp -s "$bak" "$TASKS_FILE"; then
-        print -P "%F{red}[REBREAKDOWN]%f the breakdown agent made no change to $TASKS_FILE - nothing applied (the task tree is as before)."
-        return 1
+        # A verdict, not a failure: the agent read the diff and found the tree
+        # already matches the PRD. The PRD "change" needs no task change, so the
+        # snapshot becomes the baseline (as prompt choice 3 would do) and the run
+        # continues - exiting 1 here would ask the same question on every run.
+        _plog cyan REBREAKDOWN "The breakdown agent left $TASKS_FILE unchanged - it judged the tree to match the PRD already. Nothing to apply; finished work untouched."
+        mkdir -p "$rdir"
+        print -r -- "$(hash_prd_content "$PRD_FILE")" > "$rdir/applied-$stamp.txt"
+        if [[ "$prd_changed" == true ]]; then
+            write_resolved_prd "$snapshot"
+            await_inflight_commit
+            git add "$SESSION_DIR/prd_snapshot.md" "$SESSION_DIR/prd_manifest.txt" "$rdir" 2>/dev/null
+            git commit -q -m "Refresh prd_snapshot: the re-breakdown found nothing to change" &>/dev/null || true
+        fi
+        return 0
     fi
     if ! tasks_schema_errors "$TASKS_FILE" >/dev/null; then
         rebreakdown_repair "$bsid" "re-breakdown (repair)"

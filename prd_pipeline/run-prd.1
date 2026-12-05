@@ -541,7 +541,9 @@ in place, against the current PRD - the same remedy the failure supervisor
 has, in your hands, for a task list you consider wrong. Skips the
 PRD-changed prompt. The snapshot is refreshed only once the new list passes
 the task schema and is committed; then the run restarts on the new tree.
-A rejected re-breakdown restores the previous list and exits 1.
+A rejected re-breakdown restores the previous list and exits 1; a re-breakdown
+that leaves the list unchanged is a verdict (the tree already matches the PRD):
+the snapshot is refreshed and the run continues.
 .BI \-\-rebreakdown\-brief= text
 (optional) tells the agent what is wrong. Env:
 .BR REBREAKDOWN=true ,
@@ -550,18 +552,19 @@ A rejected re-breakdown restores the previous list and exits 1.
 Cost guards (both re-breakdown paths, the supervisor's included): the agent
 runs in a FRESH session - continuing the original breakdown session stacks
 the request on its whole history (observed at 245K input tokens before the
-agent started) - and receives a lean prompt: a one-line-per-item outline of
-the tree, with the resolved PRD, the full PRD diff and the full
+agent started) - and receives one prompt that carries everything the
+breakdown must see: the full resolved PRD and the full PRD diff inline, the
+tree as a one-line-per-item outline (the full
 .B tasks.json
-written under
-.B <session>/rebreakdown/evidence-<stamp>/
-to be read selectively; the agent is told to edit
-.B tasks.json
-surgically. Only the first
+is read only for the items it rewrites, and edited surgically); the PRD, the
+diff and the outline are also written under
+.B <session>/rebreakdown/evidence-<stamp>/ .
 .B REBREAKDOWN_DIFF_LINES
-(default 400) diff lines are inline, and a prompt above
+(default 0 = all) caps the inline diff. A prompt above
 .B REBREAKDOWN_PROMPT_MAX_KB
-(default 64) is refused before anything is sent.
+(default 160) is refused before anything is sent: that is the "too big for
+one request" tripwire - split the PRD (companion docs, a delta session) so
+each breakdown fits, or raise the cap knowingly.
 .B REBREAKDOWN_CONTINUE=true
 reuses the original breakdown session instead. Thinking level:
 .B PRD_REBREAKDOWN_THINKING
@@ -1200,6 +1203,14 @@ the tree); the snapshot is refreshed and the run restarts on the new tree
 once the new list passed the task schema and is committed. With
 .B \-\-rebreakdown
 the question is skipped.
+.IP
+No question is asked when no breakdown can be needed: a completed
+re-breakdown recorded this exact PRD
+.BR ( <session>/rebreakdown/applied-<stamp> ) ,
+the manifest already records every PRD component as it is now (only the
+snapshot refresh was lost), or the snapshot and the PRD differ in whitespace
+and table padding only. In each case the snapshot is refreshed and the
+session resumes.
 .TP
 .B 2
 Finish this session first, then start a delta session for the change

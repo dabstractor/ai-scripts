@@ -14,11 +14,16 @@ own hang monitor) so nobody has to hand-roll jq over raw session JSONL:
       Every agent this pipeline session has launched: role, item, wrapper
       (= harness + model), session id, kickoff-prompt file, running or not.
 
-  prd-sv ask <role> <item|-> <message|@file|-> [--allow-edits]
-      Talk to an agent in ITS OWN session with ITS ORIGINAL wrapper/model
-      (roles: impl, research, breakdown, delta). If the session no longer
-      exists the agent is re-invoked fresh and pointed at its original
-      kickoff prompt and artifacts. Prints the reply.
+  prd-sv say <role> <item|-> <message|@file|->      (aliases: ask, send)
+      Send a message to an agent in ITS OWN session. If the agent is still
+      running (print mode, so nothing can type into it), the message goes to
+      its live inbox and is delivered by the prd-inbox.ts Pi extension as a
+      user message: a steer (default) lands after the agent's current tool
+      call; --follow-up waits for its run to finish; --interrupt aborts the
+      run first. --wait blocks for the delivery ack.
+      If the agent is NOT running, `ask` re-invokes it with its original
+      wrapper/model, session and kickoff prompt and prints the reply.
+      Roles: impl, research, breakdown, delta.
 
   prd-sv procs <tag>            process tree of a running (tagged) agent
   prd-sv probe --tag T ...      hang heuristics as JSON (used by the monitor)
@@ -318,7 +323,15 @@ def cmd_transcript(a):
 def registry_dir():
     d = os.environ.get("PRD_SV_SESSION_DIR")
     if not d:
-        die("PRD_SV_SESSION_DIR is not set (run-prd.sh exports it for the supervisor)")
+        # Invoked by hand (not from inside run-prd.sh): the newest session dir
+        # under the project's plan dir, exactly as the pipeline itself picks it.
+        plan = os.environ.get("PLAN_DIR") or "plan"
+        cands = sorted(glob.glob(os.path.join(plan, "[0-9]*_*")), key=os.path.getmtime)
+        cands = [c for c in cands if os.path.isdir(c)]
+        if not cands:
+            die("PRD_SV_SESSION_DIR is not set and no session dir found under %s/ "
+                "(run this from the project root, or export PRD_SV_SESSION_DIR)" % plan)
+        d = cands[-1]
     return os.path.join(d, "agents")
 
 
@@ -359,21 +372,103 @@ def cmd_agents(a):
             print("          extra args: %s" % " ".join(e["args"]))
 
 
+def cmd_name():
+    return os.path.basename(sys.argv[1]) if len(sys.argv) > 1 else ""
+
+
+def inbox_dir():
+    """Where prd-inbox.ts (inside each agent) and this toolbox meet. Must match
+    the extension's default."""
+    return os.environ.get("PRD_INBOX_DIR") or os.path.join(
+        os.path.expanduser("~"), ".cache", "prd-pipeline", "inbox")
+
+
+def live_deliver(e, a, msg):
+    """Agent is running: hand the message to its live inbox (prd-inbox.ts)."""
+    tag = e["tag"]
+    d = inbox_dir()
+    ready = os.path.join(d, tag + ".ready")
+    try:
+        with open(ready) as fh:
+            info = json.load(fh)
+    except (OSError, ValueError):
+        info = {}
+    if not info:
+        die("that agent is RUNNING (tag %s) but has no inbox: it was launched before "
+            "prd-inbox.ts was installed (or PRD_INBOX_OFF is set), so a live print-mode "
+            "agent cannot be messaged. Inspect it with `prd-sv transcript %s` / "
+            "`prd-sv procs %s`." % (tag, e.get("session"), tag), 3)
+    rec = {"id": "%d-%s" % (int(time.time() * 1000), os.urandom(4).hex()),
+           "ts": int(time.time() * 1000),
+           "from": a.from_ or os.environ.get("USER") or "operator",
+           "text": msg}
+    if a.follow_up:
+        rec["deliver"] = "followUp"
+    if a.interrupt:
+        rec["interrupt"] = True
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    with open(os.path.join(d, tag + ".jsonl"), "a") as fh:
+        fh.write(json.dumps(rec) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    mode = "interrupt" if a.interrupt else ("follow-up" if a.follow_up else "steer")
+    sys.stderr.write("prd-sv: queued %s for the live %s agent (tag %s, pid %s, session %s)\n"
+                     % (mode, e.get("role"), tag, info.get("pid"), e.get("session")))
+    if not a.wait:
+        sys.stderr.write("prd-sv: not waiting for delivery (--wait does); watch it land with "
+                         "`prd-sv transcript %s`\n" % e.get("session"))
+        sys.exit(0)
+    ackf = os.path.join(d, tag + ".ack")
+    deadline = time.time() + a.wait_timeout
+    while time.time() < deadline:
+        try:
+            with open(ackf) as fh:
+                for line in fh:
+                    try:
+                        r = json.loads(line)
+                    except ValueError:
+                        continue
+                    if r.get("id") != rec["id"]:
+                        continue
+                    if r.get("status") == "error":
+                        die("delivery failed: %s" % r.get("error"), 4)
+                    names = {"steered": "delivered as a steer (after the current tool call)",
+                             "queued": "queued behind the current run",
+                             "interrupted": "run aborted; message delivered as its follow-up",
+                             "sent": "delivered (agent was idle)"}
+                    print(names.get(r.get("status"), "delivered (%s)" % r.get("status")))
+                    sys.exit(0)
+        except OSError:
+            pass
+        if not tagged_pids(tag):
+            die("the agent exited before the message was delivered", 5)
+        time.sleep(1)
+    die("no delivery ack within %ss (a steer waits for the agent's current tool call to "
+        "return; --interrupt aborts it instead). Check `prd-sv transcript %s`."
+        % (a.wait_timeout, e.get("session")), 6)
+
+
 def cmd_ask(a):
     e = find_entry(a.role, a.item)
-    if e.get("tag") and tagged_pids(e["tag"]):
-        die("that agent is RUNNING right now (tag %s); a live print-mode agent cannot be "
-            "messaged. Inspect it with `prd-sv transcript %s` / `prd-sv procs %s`."
-            % (e["tag"], e.get("session"), e["tag"]), 3)
     msg = a.message
     if msg == "-":
         msg = sys.stdin.read()
     elif msg.startswith("@"):
         with open(msg[1:]) as fh:
             msg = fh.read()
+    if e.get("tag") and tagged_pids(e["tag"]):
+        return live_deliver(e, a, msg)
     cwd = e.get("cwd") or os.getcwd()
     sid = e.get("session")
     have_session = bool(sid and session_files(sid, cwd))
+    if a.follow_up or a.interrupt or a.wait or a.from_:
+        sys.stderr.write("prd-sv: --follow-up/--interrupt/--wait/--from only apply to a running agent; ignored\n")
+    if cmd_name() == "say":
+        # `say` is for LIVE agents only; re-invoking a finished agent in its
+        # session is `ask`'s job and must never happen by accident.
+        die("that agent is not running (tag %s has no live process). To re-invoke it in "
+            "its own session use: prd-sv ask %s %s <message>"
+            % (e.get("tag"), a.role, a.item), 3)
     head = ["[MESSAGE FROM THE PIPELINE SUPERVISOR]",
             "The pipeline supervisor is investigating a failure and needs your input."]
     if not a.allow_edits:
@@ -646,11 +741,23 @@ def main():
     p.set_defaults(fn=cmd_transcript)
     p = sub.add_parser("agents")
     p.set_defaults(fn=cmd_agents)
-    p = sub.add_parser("ask")
+    p = sub.add_parser("say", aliases=["ask", "send"],
+                       help="message an agent: live inbox when running, re-invoke when not")
     p.add_argument("role", choices=["impl", "research", "breakdown", "delta"])
     p.add_argument("item")
     p.add_argument("message")
-    p.add_argument("--allow-edits", action="store_true")
+    p.add_argument("--allow-edits", action="store_true",
+                   help="(not-running path) let the agent edit files")
+    p.add_argument("--follow-up", action="store_true",
+                   help="(live) queue behind the agent's current run instead of steering")
+    p.add_argument("--interrupt", action="store_true",
+                   help="(live) abort the agent's current run, then deliver")
+    p.add_argument("--from", dest="from_", default=None,
+                   help="(live) name the agent sees (default $USER)")
+    p.add_argument("--wait", action="store_true",
+                   help="(live) block until the agent acknowledges delivery")
+    p.add_argument("--wait-timeout", type=int, default=300,
+                   help="(live) seconds to wait for the ack (default 300)")
     p.set_defaults(fn=cmd_ask)
     p = sub.add_parser("procs")
     p.add_argument("tag")
