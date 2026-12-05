@@ -161,7 +161,7 @@ YOUR JOB:
 RULES (hard):
 - NEVER disable, bypass or weaken a check: no config edits to make it pass, no skip env tricks, no .only/skip/focus, no deleting or weakening failing tests, no suppression whose only purpose is to silence a fixable finding.
 - Do NOT run any state-changing git command (add, commit, stash, checkout, restore).
-- Do NOT touch anything under plan/, tasks.json, PRD.md, any PRP.md, or any PRD companion doc — pipeline state, human-owned.
+- Do NOT touch anything under plan/, tasks.json, PRD.md, any PRP.md, or any PRD companion doc — pipeline state, human-owned. The one exception, and it is ENCOURAGED: a formatting-only pass of the project's formatters / quality-gate tools (prettier, markdownlint --fix, editorconfig, the pre-commit hook) over the PRD docs changes no substance and is always OK - run it when a check asks, never fight or route around a format.
 - If fixing needs a human decision, a credential or a permission you do not have, do NOT guess or work around it: end with {\"result\":\"issue\",\"message\":\"…\"} and say exactly what is needed.
 - Shell safety: never wait on a process with pgrep/pidof using a pattern that appears in your own command line (your wrapper matches itself and the wait never exits); poll the artifact the process produces instead, and wrap any wait in \`timeout 300\`.
 

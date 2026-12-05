@@ -281,6 +281,9 @@ typeset -a PRD_ORIG_ARGS; PRD_ORIG_ARGS=("$@")
 # Absolute path of this script. Needed because inside a zsh function $0 is the
 # FUNCTION's name (FUNCTION_ARGZERO), so `exec "$0"` there would fail.
 PRD_SELF="${0:A}"
+# The ONE definition of "formatting only" for every PRD fence layer (exported
+# for prd-protect.ts; see _prd_diff_is_formatting_only).
+PRD_SUBSTANCE="${PRD_SELF:h}/prd-substance.py"
 # Whether the USER set PI_AGENT_TIMEOUT (functions.zsh defaults it right below,
 # after which "explicitly chosen" and "default" are indistinguishable).
 _PRD_USER_PI_TIMEOUT="${PI_AGENT_TIMEOUT-}"
@@ -2327,12 +2330,22 @@ sys.exit(1 if errors else 0)
 SCHEMAEOF
 }
 
-# True when <a> and <b> differ in nothing but whitespace and Markdown table
-# padding (column widths, separator dashes, blank lines, trailing spaces): a
-# formatting-only PRD edit no task can depend on. Anything else (a word, a
-# bullet marker, emphasis) counts as substantive - deliberately conservative.
+# True when <a> and <b> have the same SUBSTANCE: they differ in nothing a
+# formatter or quality-gate tool may rewrite (whitespace, wrapping, list and
+# emphasis style, heading style, table padding, escapes, blank lines around
+# blocks...). FORMATTING IS ALWAYS OK - see prd-substance.py for the exact
+# definition, shared with prd-protect.ts. Anything else (a word, a number, a
+# heading level, a list item, a table cell, code content, a paragraph split) is
+# substantive. Falls back to the old whitespace/table-only comparison when
+# python3 or the script is unavailable (strict, as before).
 # Usage: _prd_diff_is_formatting_only <a> <b>
 _prd_diff_is_formatting_only() {
+    [[ -r "$1" && -r "$2" ]] || return 1
+    if [[ -n "${PRD_SUBSTANCE:-}" && -f "$PRD_SUBSTANCE" ]] && command -v python3 >/dev/null 2>&1; then
+        python3 "$PRD_SUBSTANCE" --equal "$2" < "$1" 2>/dev/null
+        local rc=$?
+        (( rc != 2 )) && return $rc
+    fi
     local sedprog='s/[[:space:]]+/ /g; s/ *\| */|/g; /^[[:space:]]*\|[-: |]*$/s/-{3,}/---/g; s/ $//; /^[[:space:]]*$/d'
     cmp -s <(sed -E "$sedprog" "$1") <(sed -E "$sedprog" "$2")
 }
@@ -2479,7 +2492,19 @@ determine_session_state() {
     CURRENT_SESSION_DIR="$latest_dir"
     CURRENT_SESSION_NUM=$latest_num
 
+    PRD_FORMAT_REFRESH=""
     if [[ "$current_hash" == "$latest_hash" ]]; then
+        if is_session_complete "$latest_dir"; then
+            SESSION_STATE="CURRENT_MATCH_COMPLETE"
+        else
+            SESSION_STATE="CURRENT_MATCH_INCOMPLETE"
+        fi
+    elif [[ -f "$latest_dir/prd_snapshot.md" ]] && _prd_diff_is_formatting_only "$latest_dir/prd_snapshot.md" <(resolve_prd_content "$PRD_FILE"); then
+        # Same substance, different bytes: the PRD was REFORMATTED (formatter /
+        # quality gate / pipeline pass). Formatting is always OK - not a PRD
+        # change, no new session, no breakdown; the caller refreshes the snapshot.
+        print -P "%F{cyan}[SESSION]%f The PRD differs from the snapshot in formatting only (formatter / quality-gate pass) - same spec, same session."
+        PRD_FORMAT_REFRESH=1
         if is_session_complete "$latest_dir"; then
             SESSION_STATE="CURRENT_MATCH_COMPLETE"
         else
@@ -2718,6 +2743,20 @@ check_staged_prd_changes() {
 
     print -P "%F{cyan}[PRD CHECK]%f Analyzing changes..."
 
+    # FORMATTING IS ALWAYS OK: when every staged PRD component differs from HEAD in
+    # formatting only (formatter / quality gate / pipeline pass), decide here -
+    # deterministically, no classifier call - and treat it as COSMETIC.
+    local _fmt_only=true _sf
+    for _sf in "${staged_prd_files[@]}"; do
+        if ! git cat-file -e "HEAD:$_sf" 2>/dev/null || ! _prd_diff_is_formatting_only <(git show "HEAD:$_sf") <(git show ":$_sf"); then
+            _fmt_only=false
+            break
+        fi
+    done
+    if [[ "$_fmt_only" == true ]]; then
+        print -P "%F{cyan}[PRD CHECK]%f Staged PRD changes are formatting-only (same substance)."
+    fi
+    if [[ "$_fmt_only" != true ]]; then
     local CLASSIFY_PROMPT="Analyze this git diff of a Product Requirements Document (PRD.md).
 
 DIFF:
@@ -2758,6 +2797,9 @@ Output ONLY one word: COSMETIC or SUBSTANTIVE"
         fi
     done
 
+    else
+        CLEAN_RESULT=COSMETIC
+    fi
     print -P "%F{cyan}[PRD CHECK]%f Classification: $CLEAN_RESULT"
 
     if [[ "$CLEAN_RESULT" == "SUBSTANTIVE" ]]; then
@@ -2821,10 +2863,15 @@ compute_prd_protection() {
     for _p in "${PRD_PROTECTED_FILES[@]}"; do
         [[ -f "$_p" ]] || continue
         _rel="${_p#$PWD/}"; [[ "$_rel" == "$_p" ]] && _rel="$_p"
-        PRD_PROTECTED_PROMPT_TXT+="  - \`$_rel\` — PRD component (READ-ONLY, owned by humans; part of the resolved PRD)"$'\n'
+        PRD_PROTECTED_PROMPT_TXT+="  - \`$_rel\` — PRD component (its SUBSTANCE is read-only, owned by humans; part of the resolved PRD)"$'\n'
     done
     [[ -z "$PRD_PROTECTED_PROMPT_TXT" ]] && \
-        PRD_PROTECTED_PROMPT_TXT="  - \`$PRD_FILE\` — the PRD / plan document (READ-ONLY, owned by humans)"
+        PRD_PROTECTED_PROMPT_TXT="  - \`$PRD_FILE\` — the PRD / plan document (its SUBSTANCE is read-only, owned by humans)"
+    # The one thing that is always allowed - and ENCOURAGED: formatting. A
+    # formatter / quality-gate pass over the spec changes no substance; agents
+    # must run it when a check asks, never fight it or route around it.
+    PRD_PROTECTED_PROMPT_TXT+=$'\n'"  FORMATTING IS ALWAYS OK AND ENCOURAGED: reformatting these files with the project's quality-gate tools (prettier, markdownlint --fix, editorconfig, the pre-commit hook, a pipeline pass) changes no substance and is welcome. When a check, hook or gate asks for a format, run it - do not work around it, do not revert it. Only the SUBSTANCE (words, numbers, requirements, structure, code, links) is human-owned; for that, report the needed change in your result."
+    export PRD_SUBSTANCE
 }
 
 compute_prd_protection
@@ -2918,6 +2965,14 @@ elif [[ -f "$PRD_FILE" ]]; then
         print -P "%F{cyan}[SESSION]%f Manually selected session: $(basename "$CURRENT_SESSION_DIR")"
     else
         determine_session_state
+    fi
+    if [[ -n "${PRD_FORMAT_REFRESH:-}" && -n "$CURRENT_SESSION_DIR" ]]; then
+        # Realign the baseline to the reformatted PRD (pathspec-scoped: never
+        # sweeps whatever else may be staged) so the next run is a plain match.
+        write_resolved_prd "$CURRENT_SESSION_DIR/prd_snapshot.md"
+        git add "$CURRENT_SESSION_DIR/prd_snapshot.md" "$CURRENT_SESSION_DIR/prd_manifest.txt" 2>/dev/null
+        git commit -q -m "Refresh prd_snapshot (formatting-only PRD change; same substance)" -- "$CURRENT_SESSION_DIR/prd_snapshot.md" "$CURRENT_SESSION_DIR/prd_manifest.txt" &>/dev/null || true
+        print -P "%F{green}[SESSION]%f Snapshot refreshed to the reformatted PRD."
     fi
 
     # Auto-resume an interrupted bugfix breakdown BEFORE the session-state
@@ -3823,7 +3878,7 @@ Store the PRP and documentation at the path specified in your instructions.
 **You are a RESEARCH agent creating a PRP. You do NOT modify the codebase or pipeline.**
 
 ### NEVER MODIFY:
-- The resolved PRD — \`PRD.md\` plus every companion doc below (READ-ONLY, owned by humans; the pipeline hashes all of it):
+- The resolved PRD — \`PRD.md\` plus every companion doc below (SUBSTANCE read-only, owned by humans - formatting by quality-gate tools is always fine; the pipeline hashes all of it):
 $PRD_PROTECTED_PROMPT_TXT
 - \`**/tasks.json\` - Any tasks.json file anywhere (owned by orchestrator)
 - \`**/prd_snapshot.md\` - Any PRD snapshots (owned by orchestrator)
@@ -4242,7 +4297,7 @@ If a fundamental issue with the plan is found, halt and produce a thorough expla
 The following files and directories are managed by the orchestration pipeline and you must NEVER read, modify, delete, move, or reference them in any way:
 
 ### NEVER MODIFY:
-- The resolved PRD — \`PRD.md\` plus every companion doc below (READ-ONLY, owned by humans; the pipeline hashes all of it):
+- The resolved PRD — \`PRD.md\` plus every companion doc below (SUBSTANCE read-only, owned by humans - formatting by quality-gate tools is always fine; the pipeline hashes all of it):
 $PRD_PROTECTED_PROMPT_TXT
 - \`plan/\` - The entire plan directory and all contents (owned by orchestrator)
 - \`**/tasks.json\` - Any tasks.json file anywhere (owned by orchestrator)
@@ -4943,7 +4998,7 @@ notes" report as clean and silently dropped real findings.)
 **You are a VALIDATION agent. You test and report. You do NOT fix code or modify the pipeline.**
 
 ### NEVER MODIFY:
-- The resolved PRD — \`PRD.md\` plus every companion doc below (READ-ONLY, owned by humans; the pipeline hashes all of it):
+- The resolved PRD — \`PRD.md\` plus every companion doc below (SUBSTANCE read-only, owned by humans - formatting by quality-gate tools is always fine; the pipeline hashes all of it):
 $PRD_PROTECTED_PROMPT_TXT
 - \`plan/\` - The entire plan directory and all contents
 - \`**/tasks.json\` - Any tasks.json file anywhere
@@ -9167,6 +9222,14 @@ prd_protect_enforce() {
         p="$PWD/$rel"; [[ "$rel" == /* ]] && p="$rel"
         [[ -f "$PRD_PROTECT_TMP/$rel" ]] || continue
         if ! cmp -s -- "$p" "$PRD_PROTECT_TMP/$rel"; then
+            # FORMATTING IS ALWAYS OK: a formatter / quality gate / pipeline pass
+            # over the spec rewrites bytes, not substance. Same substance -> keep
+            # the new bytes, re-baseline, no violation, no stash.
+            if [[ -f "$p" ]] && _prd_diff_is_formatting_only "$PRD_PROTECT_TMP/$rel" "$p"; then
+                print -P "%F{cyan}[PRD-PROTECT]%f $rel was reformatted without changing its substance - kept (formatting by quality-gate tools is always allowed)."
+                cp -p -- "$p" "$PRD_PROTECT_TMP/$rel"
+                continue
+            fi
             violated=$((violated+1))
             stash="$stash_base/$(date +%Y%m%d-%H%M%S)_${label}"
             mkdir -p "$stash/$(dirname "$rel")"
@@ -9177,7 +9240,7 @@ prd_protect_enforce() {
         fi
     done < "$PRD_PROTECT_TMP/index"
     if (( violated > 0 )); then
-        print -P "%F{red}[PRD-PROTECT]%f Spec/PRD files are human-owned (read-only for agents). Findings belong in ${PRD_PROTECTED_REDIRECT:-the session's architecture/ dir}."
+        print -P "%F{red}[PRD-PROTECT]%f The SUBSTANCE of Spec/PRD files is human-owned (formatting-only changes are kept; everything else is reverted). Findings belong in ${PRD_PROTECTED_REDIRECT:-the session's architecture/ dir}."
         print -P "%F{red}[PRD-PROTECT]%f If the spec genuinely needs this change, apply the stashed edit by hand and re-run."
     fi
     return 0
@@ -10332,7 +10395,7 @@ if [[ -f "validation_report.md" ]]; then
         2. Fix the code to resolve these issues.
         3. Verify your fixes.
 
-        FORBIDDEN: Only edit source files to fix the reported issues. NEVER delete or move PRD.md, any PRP.md, anything under plan/, tasks.json, prd_snapshot.md, or TEST_RESULTS.md - these are pipeline state owned by humans / the orchestrator. The same rule covers every PRD companion doc (READ-ONLY, human-owned, hashed by the pipeline):
+        FORBIDDEN: Only edit source files to fix the reported issues. NEVER delete or move PRD.md, any PRP.md, anything under plan/, tasks.json, prd_snapshot.md, or TEST_RESULTS.md - these are pipeline state owned by humans / the orchestrator. The same rule covers every PRD companion doc (SUBSTANCE read-only, human-owned, hashed by the pipeline). EXCEPTION, and it is ENCOURAGED: a formatting-only pass of the project's formatters / quality-gate tools (prettier, markdownlint --fix, editorconfig, the pre-commit hook) over the PRD docs changes no substance and is always OK - run it when a check asks; never fight or route around a format:
 $PRD_PROTECTED_PROMPT_TXT
 
         SHELL SAFETY (hard rule): never wait on a process with pgrep/pidof using a pattern that appears in your own command line - your bash -c wrapper matches itself and the wait never exits (a real run lost ~50 minutes to exactly this). To poll for a process, use the bracket trick (pgrep -f '[v]alidate\.sh') or poll the artifact it produces (log tail, done-flag file), and wrap the poll in \`timeout 300 <cmd>\` so it cannot hang the run."
