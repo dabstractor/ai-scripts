@@ -113,10 +113,11 @@ stub_impl() {
 stub_supervisor() {
     _stub_probe stub_supervisor && return 0
     local text; text=$(cat)
+    print -r -- "$text" > "$PROMPT_DIR/supervisor.md"
     print -r -- "SUPERVISOR WOKEN" >> "$SMOKE_LOG"
     local df=$(print -r -- "$text" | grep -A1 '^## OUTPUT - write exactly this JSON' | tail -1 | sed -E 's/^ +//')
     [[ -n "$df" ]] || { print -r -- '{"result":"issue","message":"no decision path in the prompt"}'; return 0; }
-    print -r -- '{"class":"environment","severity":"high","summary":"Both permitted full-gate runs are spent: run 1 failed on postgres-test DNS, run 2 was killed with exit 137 by a host-wide Docker cleanup.","root_cause":"External container removal during static checks; no gate verdict, coverage or receipt exists.","action":"escalate","agent_guidance":"","human_action":"Authorize ONE more full gate run on a protected runner.","halt_pipeline":false}' > "$df"
+    print -r -- '{"class":"environment","severity":"high","summary":"Both permitted full-gate runs are spent: run 1 failed on postgres-test DNS, run 2 was killed with exit 137 by a host-wide Docker cleanup.","root_cause":"External container removal during static checks; no gate verdict, coverage or receipt exists.","action":"escalate","agent_guidance":"","human_action":"Authorize ONE more full gate run on a protected runner.","escalation_reason":"Only a maintainer can authorize another full gate run; the supervisor cannot override the spent budget or fix it with another agent retry.","halt_pipeline":false}' > "$df"
     print -r -- '{"result":"success"}'
 }
 STUBS
@@ -176,6 +177,12 @@ log="$root/log/run1.log"
 (( rc == 1 )) || fail "$log" "run 1: expected exit 1 (HALT gate on the Failed item), got $rc"
 grep -q 'SUPERVISOR WOKEN' "$SMOKE_LOG" || fail "$log" "run 1: the terminal issue never reached the supervisor"
 [[ -s "$item/supervisor/ESCALATION.md" ]] || fail "$log" "run 1: no supervisor/ESCALATION.md"
+grep -q 'VERY LAST thing in your response' "$PROMPT_DIR/supervisor.md" || fail "$log" "run 1: supervisor prompt lacks the final-handoff contract"
+grep -q '^"## Human handoff"' "$PROMPT_DIR/supervisor.md" || fail "$log" "run 1: supervisor prompt lacks the Human handoff response section"
+[[ "$(grep '^## ' "$item/supervisor/ESCALATION.md" | tail -1)" == "## Human handoff" ]] || fail "$log" "run 1: Human handoff is not the final escalation section"
+grep -q "\*\*Repository:\*\* \`$root/project\`" "$item/supervisor/ESCALATION.md" || fail "$log" "run 1: final handoff does not identify the repository"
+grep -q 'Only a maintainer can authorize another full gate run' "$item/supervisor/ESCALATION.md" || fail "$log" "run 1: final handoff omits why the supervisor escalated"
+sed -e '/^[[:space:]]*$/d' -e 's/^[[:space:]]*//' "$item/supervisor/ESCALATION.md" | tail -1 | grep -qF "cd $root/project && prd task next-failed --retry && prd" || fail "$log" "run 1: escalation does not end with the exact resume command"
 [[ "$(jq -r '.action' "$item/supervisor/decision_1.json")" == escalate ]] || fail "$log" "run 1: decision_1.json is not an escalation"
 [[ "$(status P1.M1.T1)" == Failed ]] || fail "$log" "run 1: the escalated item is $(status P1.M1.T1), expected Failed"
 [[ "$(status P1.M1.T2)" == Complete ]] || fail "$log" "run 1: the independent item did not finish (status $(status P1.M1.T2))"

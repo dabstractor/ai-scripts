@@ -7432,12 +7432,31 @@ and only HUMAN-authored content can ever be baked into the baseline.
   "grants": {"mcp_servers": [], "skills": [], "timeout_seconds": 0},
   "breakdown_brief": "rebreakdown: what is wrong with the task list and what the affected tasks should become",
   "human_action": "escalate: exactly what you need the human to do or decide",
+  "escalation_reason": "escalate: why this cannot be resolved safely without a human (not just the failure's root cause)",
   "blocks": ["escalate: ids of not-yet-complete items that depend on this one in practice even though tasks.json does not declare it"],
   "halt_pipeline": false
 }
 Set "halt_pipeline": true (escalate only) when continuing with the remaining independent
-items would be unsafe or pointless (e.g. the build is broken for everyone). Then reply with
-a two-line summary of your decision.
+items would be unsafe or pointless (e.g. the build is broken for everyone).
+
+For every action OTHER THAN escalate, reply with a two-line summary of your decision.
+For escalate, the VERY LAST thing in your response MUST be a section headed exactly
+"## Human handoff", with nothing after it. Do not merely point to the decision file or
+ESCALATION.md: put the handoff itself in your response. Keep it short and use plain,
+non-technical language a busy maintainer can understand without reading the transcript.
+Use short bullets that include ALL of the following:
+- Repository: its name and absolute path (the git top-level), plus its origin if known.
+- Problem and basic context: item $id, what the agent was trying to do, and what is blocking it.
+- Why you were invoked: this implementation attempt ended without success; include the
+  reported failure kind and detail in simple language.
+- Why you escalated: explain why you could not safely fix or decide this yourself and why
+  another agent retry would not solve it. Use escalation_reason; do not just repeat root_cause.
+- Exactly what the human must do next: state human_action concretely, mention that optional
+  retry guidance belongs in $sdir/HUMAN_NOTES.md, and give the exact resume command
+  \`cd <git-top-level> && prd task next-failed --retry && prd\`. If spec files changed, tell
+  them to run \`prd --accept-prd-changes\` before that resume command.
+End with the resume command. No text, code fence, or offer of further help may follow the
+handoff.
 
 "prp_amendment_kind": "procedural" for small manual PRP tweaks (capped at
 $SUPERVISOR_PRP_MAX_DIFF changed lines by the orchestrator) or "formatting" when your PRP
@@ -7664,6 +7683,7 @@ _sup_escalate() {
     local sdir="$dirname/supervisor" df="$SUP_DECISION_FILE"
     mkdir -p "$sdir"
     local class="unknown" severity="unknown" summary="$why" root="" human="Investigate and decide how to proceed." halt="false"
+    local escalation_reason=""
     local -a blocks
     if [[ -n "$df" ]] && _sup_decision_valid "$df" && [[ "$(jq -r '.action' "$df")" == "escalate" ]]; then
         class=$(jq -r '.class // "unknown"' "$df")
@@ -7671,6 +7691,7 @@ _sup_escalate() {
         summary=$(jq -r '.summary // ""' "$df")
         root=$(jq -r '.root_cause // ""' "$df")
         human=$(jq -r '.human_action // "" | if . == "" then "Investigate and decide how to proceed." else . end' "$df")
+        escalation_reason=$(jq -r '.escalation_reason // ""' "$df")
         halt=$(jq -r '.halt_pipeline // false' "$df")
         blocks=(${(f)"$(jq -r '(.blocks // [])[] | strings' "$df" 2>/dev/null)"})
     elif [[ -n "$df" ]] && _sup_decision_valid "$df"; then
@@ -7679,6 +7700,7 @@ _sup_escalate() {
         class=$(jq -r '.class // "unknown"' "$df")
         severity=$(jq -r '.severity // "unknown"' "$df")
     fi
+    [[ -n "$escalation_reason" ]] || escalation_reason="${root:-$why}"
     [[ "$SUPERVISOR_HALT_ON_ESCALATE" == "true" ]] && halt="true"
 
     CURRENT_PROCESSING_STATUS="Failed"
@@ -7719,6 +7741,7 @@ _sup_escalate() {
     # history, not something to overwrite: keep it next to the decisions.
     _prd_escalation_archive "$dirname" superseded >/dev/null
 
+    local proj_root; proj_root=$(git rev-parse --show-toplevel 2>/dev/null); [[ -n "$proj_root" ]] || proj_root=${PWD:A}
     local esc="$sdir/ESCALATION.md"
     cat > "$esc" <<ESC_EOF
 # ESCALATION — $id needs a human
@@ -7779,6 +7802,22 @@ ESC_EOF
             print -r -- "there to discuss; the window survives this pipeline run."
         } >> "$esc"
     fi
+    # Keep the actionable, plain-language handoff last even when live-chat
+    # metadata was appended above. This is also the supervisor's response
+    # contract (see OUTPUT in supervise_failure).
+    cat >> "$esc" <<HANDOFF_EOF
+
+## Human handoff
+- **Repository:** \`$proj_root\`
+- **Problem:** $summary
+- **Basic context:** Item $id was being implemented in this repository.
+- **Why the supervisor was invoked:** Its implementation attempt ended without success (${ITEM_FAIL_KIND:-unknown failure}: ${ITEM_FAIL_DETAIL:-no additional detail}).
+- **Why it was escalated:** $escalation_reason
+- **What you need to do:** $human
+  Write any guidance for the retry to \`$sdir/HUMAN_NOTES.md\`. If you changed spec files,
+  first run \`cd $proj_root && prd --accept-prd-changes\`. Then get the pipeline moving again with:
+  \`cd $proj_root && prd task next-failed --retry && prd\`
+HANDOFF_EOF
     print -P "\n%F{red}%B[ESCALATE]%b%f %B$id needs a human%b ($class / $severity)"
     print -r -- "           $summary"
     print -r -- "           Needed: $human"
@@ -7794,7 +7833,6 @@ ESC_EOF
             chat_line="**Chat:** drop into tmux window \`$chat_win\` — interactive pi on the supervisor's own session; just type to continue the diagnosis."
         fi
     fi
-    local proj_root; proj_root=$(git rev-parse --show-toplevel 2>/dev/null); [[ -n "$proj_root" ]] || proj_root=${PWD:A}
     local msg=":rotating_light: **prd pipeline needs you**
 $(_prd_notify_identity)
 **Item:** \`$id\` — $(jq -r --arg iid "$id" '[.. | objects | select(.id? == $iid) | .title // ""][0] // ""' "$TASKS_FILE" 2>/dev/null)
