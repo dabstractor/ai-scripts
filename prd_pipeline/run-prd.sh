@@ -13,7 +13,10 @@ run-prd.sh - PRD -> task breakdown -> research -> implement -> validate -> bug h
 
 USAGE
   run-prd.sh [options]             run / resume the pipeline (aliases: prd, prdc)
-  run-prd.sh task [tsk args...]    run tsk on the active tasks.json (bugfix first)
+  run-prd.sh task [tsk args...]    run tsk on the active tasks.json (bugfix first),
+                                   except `task next-failed [--retry]`: NOT plain
+                                   tsk - the pipeline's own handler (Failed items at
+                                   any scope; --retry hands an escalated item back)
   run-prd.sh status                combined summary: main session + EVERY bugfix
                                    session (bare `task` / `task status` do the same)
   run-prd.sh checks [plan [final] | report | gate]
@@ -420,6 +423,11 @@ _prd_task_next_failed() {
 [[ "$1" == "status" ]] && set -- task "${@:2}"
 
 # Handle 'task' subcommand: prd task [args...] -> tsk -f <current_tasks_file> [args...]
+# EXCEPT `next-failed [--retry]`, which goes to the pipeline's own handler
+# (_prd_task_next_failed: Failed items at every scope + the escalation hand-back
+# - a plain `tsk next-failed` only lists subtasks and leaves the escalation
+# open, so the next run would just restore Failed), and the bare / `status`
+# combined view. Every other argument list is a plain tsk pass-through.
 if [[ "$1" == "task" ]]; then
     shift  # Remove 'task' from arguments
 

@@ -288,6 +288,31 @@ does not use this selection: both render the
 status view described under
 .BR status .
 .IP
+.B task next\-failed
+.RB [ \-\-retry ]
+is not a pass-through either: it is the pipeline's own handler.
+.B tsk next\-failed
+runs first, unchanged, on Failed
+.IR subtasks ;
+when
+.B tsk
+reports none, the first Failed item at ANY scope (phase, milestone or task \-
+which
+.B tsk next\-failed
+alone never lists) stands in. Without
+.BR \-\-retry ,
+that item is only printed. With
+.BR \-\-retry ,
+the item (whatever its level) is reset to Planned and, when its escalation is
+still open, handed back:
+.B supervisor/ESCALATION.md
+becomes
+.BR supervisor/ESCALATION.resolved.md ,
+so the next
+.B prd
+dispatches exactly one intentional retry instead of restoring the item to
+Failed. See SUPERVISOR below.
+.IP
 Examples:
 .B run-prd.sh task status
 (combined status view),
