@@ -1,0 +1,191 @@
+#compdef prd-sv
+
+# Complete work-item IDs from prd-sv's registry for the active plan session.
+# Run from a project root, or export PRD_SV_SESSION_DIR to select a session.
+
+_prd_sv_agent_items() {
+  local wanted_role=$1 live_only=$2
+  local output line role item agent session state
+  local -a fields
+  local -aU entries
+
+  output=$(command prd-sv agents 2>/dev/null) || {
+    _message -r 'No PRD agent registry found (run from a project root or set PRD_SV_SESSION_DIR)'
+    return 1
+  }
+
+  while IFS= read -r line; do
+    # Continuation lines contain the kickoff prompt and extra arguments.
+    [[ $line == [[:space:]]* ]] && continue
+    fields=(${=line})
+    (( ${#fields} >= 4 )) || continue
+    [[ ${fields[2]} == item=* && ${fields[3]} == agent=* && ${fields[4]} == session=* ]] || continue
+
+    role=${fields[1]}
+    [[ $role == $wanted_role ]] || continue
+    item=${${fields[2]}#item=}
+    agent=${${fields[3]}#agent=}
+    session=${${fields[4]}#session=}
+    if [[ $line == *'[RUNNING]'* ]]; then
+      state=running
+    else
+      state=stopped
+      [[ $live_only == true ]] && continue
+    fi
+    entries+=("${item}:${state}; ${agent}; ${session}")
+  done <<< "$output"
+
+  if (( ${#entries} )); then
+    local item_kind=registered
+    [[ $live_only == true ]] && item_kind=running
+    _describe "$item_kind $wanted_role agent item" entries
+  elif [[ $live_only == true ]]; then
+    _message -r "No running ${wanted_role} agents in the active PRD session"
+    return 1
+  else
+    _message -r "No ${wanted_role} agents registered in the active PRD session"
+    return 1
+  fi
+}
+
+_prd_sv_sessions() {
+  local output line role item session state
+  local -a fields
+  local -aU entries
+
+  output=$(command prd-sv agents 2>/dev/null) || return 1
+  while IFS= read -r line; do
+    [[ $line == [[:space:]]* ]] && continue
+    fields=(${=line})
+    (( ${#fields} >= 4 )) || continue
+    [[ ${fields[2]} == item=* && ${fields[4]} == session=* ]] || continue
+    session=${${fields[4]}#session=}
+    [[ $session == '(none)' ]] && continue
+    role=${fields[1]}
+    item=${${fields[2]}#item=}
+    [[ $line == *'[RUNNING]'* ]] && state=running || state=stopped
+    entries+=("${session}:${role} ${item}; ${state}")
+  done <<< "$output"
+
+  (( ${#entries} )) && _describe 'agent session' entries
+  _files
+}
+
+_prd-sv() {
+  local context state state_descr line
+  typeset -A opt_args
+  local -a commands roles
+
+  commands=(
+    'transcript:inspect a condensed agent session transcript'
+    'agents:list agents registered in the active PRD session'
+    'say:message a running agent through its live inbox'
+    'ask:message an agent; re-invoke it if stopped'
+    'send:alias for ask'
+    'procs:show a running agent process tree'
+    'probe:inspect agent hang heuristics'
+    'reap:stop an agent process tree or selected subprocesses'
+    'caps:list capabilities available to the supervisor'
+  )
+  roles=(
+    'impl:implementation agent'
+    'research:research / PRP-writing agent'
+    'breakdown:PRD breakdown agent'
+    'delta:delta PRD agent'
+  )
+
+  _arguments -C \
+    '(-h --help)'{-h,--help}'[show usage]' \
+    '1:command:->command' \
+    '*::argument:->args'
+
+  case $state in
+    command)
+      _describe 'prd-sv command' commands
+      return
+      ;;
+  esac
+
+  [[ $state == args ]] || return
+
+  local subcmd=$line[1]
+  case $subcmd in
+    say|ask|send)
+      _arguments -C \
+        '(-h --help)'{-h,--help}'[show usage]' \
+        '1:agent role:->role' \
+        '2:work item:->item' \
+        '3:message, @file, or - for stdin:->message' \
+        '--allow-edits[allow edits when re-invoking a stopped agent]' \
+        '--follow-up[queue behind the current run]' \
+        '--interrupt[abort the current run before delivery]' \
+        '--from=[sender name shown to the agent]:sender name:' \
+        '--wait[wait for a live-delivery acknowledgement]' \
+        '--wait-timeout=[delivery acknowledgement timeout]:seconds:'
+      case $state in
+        role)
+          _describe 'agent role' roles
+          ;;
+        item)
+          local live_only=false
+          [[ $subcmd == say ]] && live_only=true
+          _prd_sv_agent_items "$line[1]" "$live_only"
+          ;;
+        message)
+          _message -r 'Message text, @file, or - to read the message from stdin'
+          ;;
+      esac
+      ;;
+    transcript)
+      _arguments -C \
+        '(-h --help)'{-h,--help}'[show usage]' \
+        '1:session ID or JSONL file:->session' \
+        '--last=[maximum number of events]:event count:' \
+        '--calls[show only tool calls and results]' \
+        '--errors[show only errors]' \
+        '--stats[show transcript statistics]' \
+        '--think[include thinking events]' \
+        '--grep=[filter events by regular expression]:regular expression:' \
+        '--full[do not truncate event text]' \
+        '--width=[truncation width]:characters:'
+      [[ $state == session ]] && _prd_sv_sessions
+      ;;
+    procs)
+      _arguments \
+        '(-h --help)'{-h,--help}'[show usage]' \
+        '1:agent process tag:->tag'
+      [[ $state == tag ]] && _message -r 'Agent tag from the active session registry'
+      ;;
+    probe)
+      _arguments -C \
+        '(-h --help)'{-h,--help}'[show usage]' \
+        '--tag=[agent process tag (required)]:agent tag:' \
+        '--session=[session ID to inspect]:session ID:->session' \
+        '--file=[output log to inspect]:log file:_files' \
+        '--idle-min=[silence threshold in seconds]:seconds:' \
+        '--threshold=[suspicion score threshold]:score:' \
+        '--sample=[process sampling duration]:seconds:'
+      [[ $state == session ]] && _prd_sv_sessions
+      ;;
+    reap)
+      _arguments \
+        '(-h --help)'{-h,--help}'[show usage]' \
+        '1:agent process tag:->tag' \
+        '--pids=[comma-separated subprocess PIDs]:PIDs:' \
+        '--nudge[kill only subprocesses, never the agent]' \
+        '--grace=[SIGTERM grace period]:seconds:'
+      [[ $state == tag ]] && _message -r 'Agent tag from the active session registry'
+      ;;
+    watch-commit)
+      _arguments \
+        '1:pipeline owner PID:' \
+        '2:commit worker PID:' \
+        '3:ready file:_files'
+      ;;
+    agents|caps)
+      _arguments '(-h --help)'{-h,--help}'[show usage]'
+      ;;
+  esac
+}
+
+_prd-sv "$@"
