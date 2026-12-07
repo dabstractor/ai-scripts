@@ -100,9 +100,9 @@ FAILURE HANDLING  (see the manual: FAILURE SUPERVISOR)
                                           [SUPERVISOR_HALT_ON_ESCALATE=false]
                          Escalations always write <item>/supervisor/ESCALATION.md
                          and ping Mattermost when MATTERMOST_WEBHOOK_URL is set.
-                         An open ESCALATION.md blocks the item across restarts (no agent
-                         launch, no new escalation) until `prd task next-failed --retry`
-                         hands it back for ONE intentional retry.
+                         An open ESCALATION.md never blocks a restart: the next
+                         `prd` run hands the item back for ONE intentional retry
+                         that carries the escalation and HUMAN_NOTES.md.
       --no-escalate-chat  escalation: don't open an interactive pi chat on the
                          supervisor's own session in a tmux window (drop-in
                          diagnosis chat)              [SUPERVISOR_ESCALATE_CHAT=true]
@@ -129,7 +129,8 @@ AGENTS  (wrapper names from ~/.config/zsh/functions.zsh)
   Role values may start with PI_PROVIDER=..., PI_MODEL=..., PI_THINKING=...
   followed by one wrapper name. No shell commands or CLI flags in the value.
   pioa honors all three settings; PI_THINKING overrides stage defaults.
-  AGENT=piz              research/PRP writing, cleanup
+  AGENT=piz              cleanup and default for RESEARCH_AGENT
+  RESEARCH_AGENT=$AGENT  research/PRP writing (including parallel research)
   BREAKDOWN_AGENT=pioa   task breakdown (default: xhigh), delta PRD, re-breakdowns
                          (prompt choice 1, --rebreakdown, supervisor remedy)
   IMPL_AGENT=pizf        implementation, verify re-prompt, post-validation fixer
@@ -320,25 +321,27 @@ unalias python3 2>/dev/null || true
 # --- 2. Subcommands ---
 
 # --- Open escalations -------------------------------------------------------
-# An escalation (the supervisor's "escalate" remedy) is a DURABLE BLOCK on its
-# item, never an interruption. <item>/supervisor/ holds its state:
-#   ESCALATION.md                      open: the item waits on a maintainer. No
-#                                      pipeline run launches an agent for it,
-#                                      wakes a supervisor for it or writes a
-#                                      new decision/ESCALATION.md - however
-#                                      often the pipeline is restarted and
-#                                      whatever tasks.json says. (A Failed
-#                                      item used to be walked again by every
-#                                      new run and sent back into its session
-#                                      as a mid-flight RESUME: the agent
-#                                      re-reported the same blocker and each
-#                                      restart raised a duplicate escalation.)
-#   ESCALATION.resolved.md             a maintainer handed the item back with
-#                                      `prd task next-failed --retry`: the
-#                                      NEXT dispatch is ONE intentional retry
-#                                      that carries this escalation and
+# An escalation (the supervisor's "escalate" remedy) holds its item for the
+# REST OF THE RUN that raised it - never across runs. <item>/supervisor/ holds
+# its state:
+#   ESCALATION.md                      open, written by _sup_escalate. The item
+#                                      stays Failed until this run ends (a
+#                                      same-run re-dispatch is refused). The
+#                                      NEXT pipeline run is the maintainer's
+#                                      hand-back: the file becomes
+#                                      ESCALATION.resolved.md and the item gets
+#                                      ONE intentional retry. (It used to
+#                                      block every restart until
+#                                      `prd task next-failed --retry` or a
+#                                      manual delete.)
+#   ESCALATION.resolved.md             handed back - by a restart, or ahead of
+#                                      it by `prd task next-failed --retry`:
+#                                      the NEXT dispatch is ONE intentional
+#                                      retry that carries this escalation and
 #                                      HUMAN_NOTES.md.
 #   escalations/<stamp>-ESCALATION.md  history: kept, never replayed.
+# Items escalated by THIS run (ids): not handed back within it.
+ESCALATED_THIS_RUN=()
 _prd_escalation_open()     { [[ -s "$1/supervisor/ESCALATION.md" ]] }
 _prd_escalation_resolved() { [[ -s "$1/supervisor/ESCALATION.resolved.md" ]] }
 
@@ -366,8 +369,9 @@ _prd_escalation_move() {
     mv -f "$f" "$dest"
 }
 
-# Hand an escalated item back to the pipeline (what `prd task next-failed
-# --retry` does for the item it resets): the open escalation becomes resolved -
+# Hand an escalated item back to the pipeline - what the next pipeline run does
+# by itself for an item with an open escalation, and what `prd task next-failed
+# --retry` does ahead of it: the open escalation becomes resolved -
 # kept verbatim - and the next pipeline run dispatches exactly one intentional
 # retry for the item. rc 0 when there was an open escalation.
 # Usage: _prd_escalation_hand_back <item-dir>
@@ -719,6 +723,7 @@ esac
 #   piz  = pi + z.ai, print mode, default model glm-5.2 (override via PI_MODEL)
 #   pizt = forced glm-5-turbo (faster; use for implementation via IMPL_AGENT)
 AGENT="${AGENT:-piz}"
+RESEARCH_AGENT="${RESEARCH_AGENT:-$AGENT}"
 # Task breakdown on OpenAI GPT-6.2 Astra via pioa (ChatGPT subscription,
 # usage deliberately limited to interactive planning (poai) + this breakdown
 # stage). pioa is CLI-flag-only (~/.config/zsh/functions.zsh) — nothing is
@@ -730,7 +735,7 @@ AGENT="${AGENT:-piz}"
 BREAKDOWN_AGENT="${BREAKDOWN_AGENT:-pizr}"
 # Implementation agent: WRITES CODE - the per-task/subtask PRP-execute step, plus
 # the post-validation Fix step. Defaults to pizt = glm-5-turbo (faster codegen).
-# To run implementation on the same model as planning: IMPL_AGENT=$AGENT ...
+# To run implementation on the same model as research: IMPL_AGENT=$RESEARCH_AGENT ...
 IMPL_AGENT="${IMPL_AGENT:-pizf}"
 # Binary classifier (no tools, no session) for COSMETIC/SUBSTANTIVE & CLEAN/DIRTY.
 # glm-5-turbo = cheap/fast one-word answers. Retries are fresh calls
@@ -843,7 +848,7 @@ SUPERVISOR_AGENT_POOL="${SUPERVISOR_AGENT_POOL:-}"
 
 # Convert configured role specs into single callable tokens before any launch.
 source "${PRD_SELF:h}/agent-config.zsh" || exit 1
-for _prd_role in AGENT BREAKDOWN_AGENT IMPL_AGENT VALIDATION_AGENT BUG_FINDER_AGENT \
+for _prd_role in AGENT RESEARCH_AGENT BREAKDOWN_AGENT IMPL_AGENT VALIDATION_AGENT BUG_FINDER_AGENT \
     CLASSIFIER_AGENT SUPERVISOR_AGENT SUPERVISOR_SUMMARY_AGENT; do
     _prd_configure_agent "$_prd_role" || exit 1
 done
@@ -1269,7 +1274,7 @@ restore_tasks_json() {
 
 # MCP server configuration for PRP creation (web search for research)
 # DISABLED 2026-01-25: Testing if MCP server causes research phase stalls
-# if [[ "$AGENT" == "glp" ]]; then
+# if [[ "$RESEARCH_AGENT" == "glp" ]]; then
 #     PRP_AGENT_MCP_ARGS="--mcp-config=$(mcpp z-ai-web-search-prime)"
 # else
 #     PRP_AGENT_MCP_ARGS=""
@@ -1293,17 +1298,12 @@ PRP_AGENT_MCP_ARGS=""
 # every agent as its own child process: stdin-fed prompt temp files, watchdog
 # timeouts, pipefail exit codes, and stdout capture (bug-hunt transcript,
 # implementation result greps) are all untouched. The pane is a READ-ONLY live
-# viewer rendered from pi's own on-disk record of the run:
-#   * session runs (--session-id ...): pi appends every message — thinking,
-#     tool calls, tool results — to
-#     ~/.pi/agent/sessions/<cwd-slug>/<timestamp>_<session-id>.jsonl
-#     incrementally as it works (same --session-id resumes append to the same
-#     file, so retry/nudge attempts continue in one pane). The viewer tails it.
-#   * sessionless runs (validation, fixer): these are the only major calls
-#     with no session file. When (and only when) panes are enabled they are
-#     upgraded to `pi --mode json` and their NDJSON event stream is redirected
-#     to a temp log the viewer tails (same renderer). Outside tmux they behave
-#     exactly as before (plain text to stdout).
+# viewer rendered from the agent's on-disk record of the run:
+#   * named runs: follow Pi's session log or the Claude Code wrapper's UUID
+#     transcript. No changes to the agent's stdout or resume behavior.
+#   * unnamed runs (validation, fixer): follow a temp log containing Pi JSON
+#     events or Claude Code's stream-json output. Outside tmux the agent still
+#     prints plain text.
 # A viewer never outlives the pipeline: it polls its parent pid and exits (and
 # closes its own pane) when the parent dies, so even a SIGKILLed run leaves no
 # stale panes.
@@ -1367,14 +1367,10 @@ prd_pane_viewer_install() {
     local tmp="$dir/.pane-view.$$.tmp"
     cat > "$tmp" <<'PRD_PANE_VIEWER_EOF'
 #!/usr/bin/env python3
-"""prd-pane-view.py — live read-only viewer for a pi agent run, meant to run
-inside a tmux pane opened by run-prd.sh.
+"""prd-pane-view.py — live read-only viewer for Pi and Claude Code.
 
-Renders, as they are appended:
-  * a pi SESSION file (JSONL, one complete entry per line — type "message"), or
-  * a `pi --mode json` NDJSON event stream captured to a log file (complete
-    messages arrive as type "message_end"; the stream variants share the
-    renderer). Raw non-JSON lines (stderr etc.) are echoed truncated.
+Renders named sessions and captured JSON streams. Raw non-JSON lines
+(stderr etc.) are echoed truncated.
 
 Exits when the parent pipeline pid dies so panes never outlive the run, then
 closes its own tmux pane (guarded: never the window's last pane).
@@ -1486,6 +1482,28 @@ def render_message(msg):
                         out("  " + ln)
 
 
+def render_claude_message(msg, role):
+    content = msg.get("content")
+    if isinstance(content, str):
+        content = [{"type": "text", "text": content}]
+    normalized = []
+    for b in content if isinstance(content, list) else []:
+        if not isinstance(b, dict):
+            continue
+        t = b.get("type")
+        if t == "tool_use":
+            normalized.append({"type": "toolCall", "name": b.get("name", "?"),
+                               "arguments": b.get("input")})
+        elif t == "tool_result":
+            result = b.get("content")
+            render_message({"role": "toolResult", "isError": b.get("is_error"),
+                            "content": ([{"type": "text", "text": result}]
+                                        if isinstance(result, str) else result)})
+        elif t in ("text", "thinking"):
+            normalized.append(b)
+    render_message({"role": role, "content": normalized})
+
+
 def handle_line(line):
     if not line.strip():
         return
@@ -1494,9 +1512,15 @@ def handle_line(line):
     except Exception:
         out("%s  | %s%s" % (DIM, oneline(line, cols() - 6), RESET))
         return
+    if not isinstance(d, dict):
+        return
     t = d.get("type")
     if t in ("message", "message_end"):
         render_message(d.get("message") or {})
+    elif t in ("assistant", "user") and isinstance(d.get("message"), dict):
+        render_claude_message(d["message"], t)
+    elif t == "result" and d.get("is_error"):
+        out("%s  error: %s%s" % (RED, oneline(d.get("result") or d.get("errors") or d.get("subtype"), cols() - 10), RESET))
     elif t == "model_change":
         out("%s  model: %s/%s%s" % (DIM, d.get("provider"), d.get("modelId"), RESET))
     # everything else (deltas, custom metrics, session header, ...) is skipped
@@ -1509,9 +1533,10 @@ class Follower:
     seek_end=False reads from byte 0 (log files are born empty microseconds
     before the pane opens; anything already in them must not be missed)."""
 
-    def __init__(self, path, seek_end=True):
+    def __init__(self, path, seek_end=True, start_offset=None):
         self.path = path
         self.seek_end = seek_end
+        self.start_offset = start_offset
         self.f = None
         self.pos = 0
 
@@ -1520,9 +1545,12 @@ class Follower:
             self.f = open(self.path, "rb")
         except OSError:
             return False
-        self.pos = self.f.seek(0, os.SEEK_END) if self.seek_end else 0
-        if not self.seek_end:
-            self.f.seek(0)
+        if self.start_offset is not None:
+            size = os.fstat(self.f.fileno()).st_size
+            self.pos = self.f.seek(self.start_offset if self.start_offset <= size else 0)
+            self.start_offset = None
+        else:
+            self.pos = self.f.seek(0, os.SEEK_END) if self.seek_end else 0
         return True
 
     def poll(self):
@@ -1547,17 +1575,9 @@ class Follower:
         data = self.f.read()
         if not data:
             return []
-        self.pos += len(data)
-        text = data.decode("utf-8", "replace")
-        lines = text.split("\n")
-        if text.endswith("\n"):
-            lines.pop()
-        else:
-            partial = lines.pop()
-            enc = len(partial.encode("utf-8", "replace"))
-            self.pos -= enc
-            self.f.seek(self.pos)
-        return lines
+        end = data.rfind(b"\n") + 1
+        self.pos += end
+        return [line.decode("utf-8", "replace") for line in data[:end].split(b"\n")[:-1]]
 
 
 def resolve_session_file(sdir, sid, timeout):
@@ -1624,8 +1644,10 @@ def main():
     ap.add_argument("--parent-pid", type=int, default=0)
     mx = ap.add_mutually_exclusive_group(required=True)
     mx.add_argument("--session-id")
+    mx.add_argument("--session-file")
     mx.add_argument("--log-file")
     ap.add_argument("--sessions-dir", default="")
+    ap.add_argument("--start-offset", type=int, default=0)
     ap.add_argument("--discover-timeout", type=int, default=600)
     a = ap.parse_args()
 
@@ -1645,12 +1667,16 @@ def main():
             close_own_pane()
             return
         out("%s   following %s%s" % (DIM, path, RESET))
+    elif a.session_file:
+        path = a.session_file
+        out("%s   waiting for Claude session: %s%s" % (DIM, path, RESET))
     else:
         open(a.log_file, "a").close()  # ensure it exists
         out("%s   following %s%s" % (DIM, a.log_file, RESET))
         path = a.log_file
 
-    fol = Follower(path, seek_end=bool(a.session_id))
+    fol = Follower(path, seek_end=bool(a.session_id),
+                   start_offset=a.start_offset if a.session_file else None)
     last_event = time.time()
     last_beat = 0
     last_title = 0.0
@@ -1945,8 +1971,8 @@ prd_pane_close_mine() {
 }
 
 # Open a viewer pane.
-#   prd_pane_open <label> [session_id]
-#     session_id set    → viewer follows pi's session file for that id
+#   prd_pane_open <label> [session_id] [agent]
+#     session_id set    → viewer follows that agent's session file
 #     session_id empty  → viewer follows a fresh temp log (log mode; the runner
 #                         helpers redirect agent output into $PRD_PANE_LOG)
 # On success sets PRD_PANE_CUR (pane id) and PRD_PANE_LOG (log mode). All tmux
@@ -1955,18 +1981,21 @@ prd_pane_open() {
     PRD_PANE_CUR=""
     PRD_PANE_LOG=""
     prd_pane_enabled || return 1
-    local label="$1" sid="$2"
-    local logf="" sdir=""
-    if [[ -n "$sid" ]]; then
-        sdir=$(_pi_sessions_dir)
-    else
-        logf=$(mktemp -t prd-pane-log.XXXXXX 2>/dev/null) || return 1
-    fi
+    local label="$1" sid="$2" agent="$3"
+    local logf="" sdir="" session_path offset
     local script="python3 ${(q)PRD_PANE_VIEWER} --label ${(q)label} --parent-pid $$"
-    if [[ -n "$sid" ]]; then
-        script+=" --sessions-dir ${(q)sdir} --session-id ${(q)sid}"
-    else
+    if [[ -z "$sid" ]]; then
+        logf=$(mktemp -t prd-pane-log.XXXXXX 2>/dev/null) || return 1
         script+=" --log-file ${(q)logf}"
+    elif _prd_agent_is_claude "$agent"; then
+        session_path=$(_prd_claude_session_path "$sid") || return 1
+        # Snapshot history before launching the agent, even if tmux starts
+        # the viewer late. For a new session there is no history to skip.
+        offset=$(stat -c %s -- "$session_path" 2>/dev/null) || offset=0
+        script+=" --session-file ${(q)session_path} --start-offset $offset"
+    else
+        sdir=$(_pi_sessions_dir)
+        script+=" --sessions-dir ${(q)sdir} --session-id ${(q)sid}"
     fi
     # Split beside the PIPELINE PANE, not the window captured at startup: pane
     # ids are stable across join-pane/move-pane, so the viewer follows the
@@ -3147,6 +3176,7 @@ elif [[ -f "$PRD_FILE" ]]; then
             PRD_FILE="$_BFX_BREAKDOWN_SESSION/$BUG_RESULTS_FILE" \
             SCOPE="$BUGFIX_SCOPE" \
             AGENT="$AGENT" \
+            RESEARCH_AGENT="$RESEARCH_AGENT" \
             PLAN_DIR="$_BFX_BREAKDOWN_SESSION" \
             PARALLEL_RESEARCH="$PARALLEL_RESEARCH" \
             RESEARCH_DEPTH="$RESEARCH_DEPTH" \
@@ -5763,7 +5793,7 @@ The previous PRP defines what will exist when your item begins implementation.
 
         # research_sid (set at the top of the iteration) pins a deterministic
         # session id per item so the retry below resumes THIS item.
-        agent_register research "$cid" "$AGENT" "$research_sid" research "$PRP_CREATE_PROMPT" "Create a PRP for $(get_scope_name) $cid of the PRD (background research). PRP file: $cdir/PRP.md. Research files: $cdir/research/. Item title, description and PRD selectors: see $cid in $TASKS_FILE."
+        agent_register research "$cid" "$RESEARCH_AGENT" "$research_sid" research "$PRP_CREATE_PROMPT" "Create a PRP for $(get_scope_name) $cid of the PRD (background research). PRP file: $cdir/PRP.md. Research files: $cdir/research/. Item title, description and PRD selectors: see $cid in $TASKS_FILE."
         PRD_PANE_LABEL="research $cid" PRD_PANE_SESSION="$research_sid" run_agent_stdin "$PRP_CREATE_PROMPT Create a PRP for $(get_scope_name) $cid of the PRD.
 
 CRITICAL OUTPUT PATHS (use these EXACT paths):
@@ -5786,11 +5816,11 @@ $prd_index_content
 <issue_feedback>
 $issue_feedback
 </issue_feedback>
-<plan_status>$(tsk -f "$TASKS_FILE" status)</plan_status>$prev_context" $AGENT --session-id "$research_sid" $PRP_AGENT_MCP_ARGS
+<plan_status>$(tsk -f "$TASKS_FILE" status)</plan_status>$prev_context" $RESEARCH_AGENT --session-id "$research_sid" $PRP_AGENT_MCP_ARGS
 
         if [[ ! -f "$cdir/PRP.md" ]]; then
             print -P "%F{yellow}[PARALLEL]%f PRP.md not found for $cid, retrying..."
-            PRD_PANE_LABEL="research $cid (retry)" PRD_PANE_SESSION="$research_sid" run_with_retry $AGENT --session-id "$research_sid" -p "You didn't write the file. Make sure you write the file to $cdir/PRP.md" < /dev/null
+            PRD_PANE_LABEL="research $cid (retry)" PRD_PANE_SESSION="$research_sid" run_with_retry $RESEARCH_AGENT --session-id "$research_sid" -p "You didn't write the file. Make sure you write the file to $cdir/PRP.md" < /dev/null
         fi
         if [[ ! -f "$cdir/PRP.md" ]]; then
             print -P "%F{red}[PARALLEL]%f Background research FAILED for $cid - no PRP created"
@@ -7743,6 +7773,7 @@ _sup_escalate() {
 
     local proj_root; proj_root=$(git rev-parse --show-toplevel 2>/dev/null); [[ -n "$proj_root" ]] || proj_root=${PWD:A}
     local esc="$sdir/ESCALATION.md"
+    ESCALATED_THIS_RUN+=("$id")
     cat > "$esc" <<ESC_EOF
 # ESCALATION — $id needs a human
 
@@ -7776,15 +7807,15 @@ ${declared:-(no other item depends on $id)}
 $( if [[ -n "$ITEM_FAIL_CHECKS" && -f "$ITEM_FAIL_CHECKS" ]]; then head -c 6000 "$ITEM_FAIL_CHECKS"; else print -r -- "(no required check failed; see the supervisor decision above)"; fi )
 
 ## To resume
-Until then, every pipeline run leaves this item blocked: no agent is launched for it and no new
-escalation is raised, however often the pipeline is restarted.
+The item stays Failed for the rest of THIS pipeline run; it does not block the next one.
 1. Fix what is described above.
 2. Recommended: write the resolution for the agents into \`$sdir/HUMAN_NOTES.md\` - it is handed to
    the implementing agent of the retry below (authoritative; it overrides the PRP where they
    conflict), so state any run you authorize explicitly (e.g. "one more full gate run on runner X").
-3. \`prd task next-failed --retry && prd\` - hands the item back: the next run dispatches exactly ONE
+3. Run \`prd\` again - the restart itself hands the item back: it dispatches exactly ONE
    intentional retry with this escalation and your notes attached (this file is kept as
    ESCALATION.resolved.md until that retry launches, then archived under supervisor/escalations/).
+   \`prd task next-failed --retry\` does the same explicitly, ahead of the run.
 4. If spec files changed during the escalation chat (you authorized the supervisor to
    edit them), re-hash the baseline first: \`prd --accept-prd-changes\`
 ESC_EOF
@@ -7816,7 +7847,7 @@ ESC_EOF
 - **What you need to do:** $human
   Write any guidance for the retry to \`$sdir/HUMAN_NOTES.md\`. If you changed spec files,
   first run \`cd $proj_root && prd --accept-prd-changes\`. Then get the pipeline moving again with:
-  \`cd $proj_root && prd task next-failed --retry && prd\`
+  \`cd $proj_root && prd\` - the restart hands this item back for one intentional retry.
 HANDOFF_EOF
     print -P "\n%F{red}%B[ESCALATE]%b%f %B$id needs a human%b ($class / $severity)"
     print -r -- "           $summary"
@@ -7843,7 +7874,7 @@ $(_prd_notify_identity)
 **Pipeline:** $([[ "$halt" == "true" ]] && print "HALTED" || print "continuing with independent items")
 ${chat_line:+$chat_line
 }**Details:** \`${esc:A}\`
-Resume: \`cd $proj_root && prd task next-failed --retry && prd\`"
+Resume: fix the cause, then run \`cd $proj_root && prd\` again - the restart hands this item back for one retry"
     if notify_human "$msg"; then
         _plog green ESCALATE "Human pinged on Mattermost."
     elif [[ -n "${MATTERMOST_WEBHOOK_URL:-}" ]]; then
@@ -8298,28 +8329,27 @@ _execute_item_attempt() {
         return 0
     fi
 
-    # An OPEN ESCALATION is a durable block, not an interruption. From the
-    # moment _sup_escalate wrote supervisor/ESCALATION.md the item waits on a
-    # maintainer until one hands it back with `prd task next-failed --retry` -
-    # across every pipeline restart, whatever tasks.json says. It used to be
-    # walked like any non-Complete item: flipped to Implementing and, because
-    # prd-impl-<item> has session history, sent back into that session as a
-    # mid-flight RESUME "with all the original rules" - so the agent re-reported
-    # the same spent budget and every restart bought a supervisor round and a
-    # duplicate escalation for the one blocker. Nothing is launched, woken or
-    # written here; the HALT gate after the loop still reports it as Failed.
+    # An OPEN ESCALATION never blocks a restart: STARTING the pipeline again is
+    # the maintainer's hand-back (`prd task next-failed --retry` is optional).
+    # The file becomes ESCALATION.resolved.md - kept verbatim - and the dispatch
+    # below sends ONE intentional retry that carries it plus HUMAN_NOTES.md
+    # (_prd_retry_after_escalation_prompt), never the stale mid-flight RESUME
+    # framing the agent had already stopped on. Within the run that raised it
+    # the item stays Failed: no same-run re-dispatch, no duplicate escalation.
+    # (It used to wait across every restart until the maintainer ran the
+    # hand-back command or deleted the file by hand.)
     if _prd_escalation_open "$dirname"; then
         local _esc_summary
         _esc_summary=$(sed -n '/^## What happened$/{n;p;}' "$dirname/supervisor/ESCALATION.md" 2>/dev/null | head -1 | cut -c1-220)
-        if [[ "$current_status" != "Failed" ]]; then
-            # tasks.json was edited around the hand-back: the escalation still owns the item.
-            print -P "%F{yellow}[ESCALATED]%f $id is $current_status in tasks.json but its escalation is still open - restoring Failed (hand it back with: prd task next-failed --retry)"
-            run_with_retry tsk_cmd update "$id" Failed
+        if (( ${ESCALATED_THIS_RUN[(Ie)$id]} )); then
+            print -P "\n%F{yellow}[ESCALATED]%f $id was escalated earlier in this run - not dispatching it again ($dirname/supervisor/ESCALATION.md)."
+            print -P "%F{yellow}[ESCALATED]%f   ${_esc_summary//%/%%}"
+            print -P "%F{yellow}[ESCALATED]%f   It does not block the next run: fix the cause, optionally write $dirname/supervisor/HUMAN_NOTES.md, then just run prd again."
+            return 0
         fi
-        print -P "\n%F{yellow}[ESCALATED]%f $id is waiting on a maintainer - not dispatching ($dirname/supervisor/ESCALATION.md)."
-        print -P "%F{yellow}[ESCALATED]%f   ${_esc_summary//%/%%}"
-        print -P "%F{yellow}[ESCALATED]%f   Pipeline restarts leave it blocked and raise no new escalation. To resume: fix the cause, optionally write $dirname/supervisor/HUMAN_NOTES.md, then: prd task next-failed --retry && prd"
-        return 0
+        print -P "\n%F{cyan}[RETRY]%f $id: open escalation from an earlier run - this restart hands the item back ($dirname/supervisor/ESCALATION.md -> ESCALATION.resolved.md)."
+        print -P "%F{cyan}[RETRY]%f   ${_esc_summary//%/%%}"
+        _prd_escalation_hand_back "$dirname" && run_with_retry tsk_cmd update "$id" Planned
     fi
 
     # Dependency gate: never implement a consumer before its producers.
@@ -8395,8 +8425,8 @@ $prd_index_content
 $issue_feedback
 </issue_feedback>
 <plan_status>$(tsk_cmd status)</plan_status>"
-        agent_register research "$id" "$AGENT" "prd-prp-$(basename "$dirname")" research "$PRP_CREATE_PROMPT" "$_rprompt"
-        PRD_PANE_LABEL="research $id" PRD_PANE_SESSION="prd-prp-$(basename "$dirname")" run_with_retry_stdin "$PRP_CREATE_PROMPT $_rprompt" $AGENT --session-id "prd-prp-$(basename "$dirname")" $PRP_AGENT_MCP_ARGS
+        agent_register research "$id" "$RESEARCH_AGENT" "prd-prp-$(basename "$dirname")" research "$PRP_CREATE_PROMPT" "$_rprompt"
+        PRD_PANE_LABEL="research $id" PRD_PANE_SESSION="prd-prp-$(basename "$dirname")" run_with_retry_stdin "$PRP_CREATE_PROMPT $_rprompt" $RESEARCH_AGENT --session-id "prd-prp-$(basename "$dirname")" $PRP_AGENT_MCP_ARGS
         # Check for interruption before marking as failed
         if [[ "$SHUTDOWN_REQUESTED" == "true" ]]; then
             print -P "%F{yellow}[INTERRUPTED]%f PRP creation interrupted - leaving in Researching state for resume"
@@ -8404,7 +8434,7 @@ $issue_feedback
         fi
         if [[ ! -f "$dirname/PRP.md" ]]; then
             print -P "%F{yellow}[RETRY]%f PRP.md not found. Retrying..."
-            PRD_PANE_LABEL="research $id (retry)" PRD_PANE_SESSION="prd-prp-$(basename "$dirname")" run_with_retry $AGENT --session-id "prd-prp-$(basename "$dirname")" -p "You didn't write the file. Make sure you write the file to $dirname/PRP.md" < /dev/null
+            PRD_PANE_LABEL="research $id (retry)" PRD_PANE_SESSION="prd-prp-$(basename "$dirname")" run_with_retry $RESEARCH_AGENT --session-id "prd-prp-$(basename "$dirname")" -p "You didn't write the file. Make sure you write the file to $dirname/PRP.md" < /dev/null
         fi
         # Check again for interruption
         if [[ "$SHUTDOWN_REQUESTED" == "true" ]]; then
@@ -8496,7 +8526,7 @@ All the original rules still apply. When the work is complete and its tests pass
         [[ "$impl_prompt" == "$PRP_EXECUTE_PROMPT "* ]] && _kick="${impl_prompt#$PRP_EXECUTE_PROMPT }"
         agent_register impl "$id" "$impl_agent" "$impl_sid" impl "$PRP_EXECUTE_PROMPT" "$_kick" "${SUP_IMPL_EXTRA_ARGS[@]}"
         setopt pipefail
-        prd_pane_open "impl $id" "$impl_sid"
+        prd_pane_open "impl $id" "$impl_sid" "$impl_agent"
         # Who is actually implementing: the wrapper resolved to a concrete
         # harness command (this shell), then the real argv of the live process.
         _agent_announce "impl $id" "$impl_agent" "$impl_sid" "$SESSION_DIR/agents/impl-${id//./}.json" "${SUP_IMPL_EXTRA_ARGS[@]}" -p "<prompt>"
@@ -8811,7 +8841,7 @@ $verify_prompt"
 
                 prd_protect_snapshot
                 setopt pipefail
-                prd_pane_open "impl $id (verify $verify_attempt/$VERIFY_ATTEMPTS)" "$impl_sid"
+                prd_pane_open "impl $id (verify $verify_attempt/$VERIFY_ATTEMPTS)" "$impl_sid" "$impl_agent"
                 _agent_announce "impl $id verify $verify_attempt/$VERIFY_ATTEMPTS" "$impl_agent" "$impl_sid" ""
                 _agent_guard_begin "impl $id (verify $verify_attempt/$VERIFY_ATTEMPTS)" "$impl_agent" "$impl_sid" "$verify_out"
                 PI_AGENT_TIMEOUT="${SUP_IMPL_TIMEOUT:-$IMPL_TIMEOUT}" $impl_agent --session-id "$impl_sid" -p "$verify_prompt" < /dev/null 2>&1 | tee "$verify_out" >/dev/null
@@ -8954,13 +8984,13 @@ $verify_prompt"
 }
 
 # Simple retry logic with shutdown support (infinite retries)
-# tmux-pane wrapper: PRD_PANE_LABEL="..." [PRD_PANE_SESSION=<pi session id>]
+# tmux-pane wrapper: PRD_PANE_LABEL="..." [PRD_PANE_SESSION=<named session id>]
 # before the call opens a live viewer pane for the duration of the invocation
 # (all retry attempts included). See the "Tmux live agent panes" block above.
 run_with_retry() {
     local _pl="$PRD_PANE_LABEL" _ps="$PRD_PANE_SESSION"
     unset PRD_PANE_LABEL PRD_PANE_SESSION 2>/dev/null
-    [[ -n "$_pl" ]] && prd_pane_open "$_pl" "$_ps"
+    [[ -n "$_pl" ]] && prd_pane_open "$_pl" "$_ps" "$1"
     local _log="$PRD_PANE_LOG"
     prd_protect_snapshot
     _run_with_retry_core "$@"
@@ -9044,16 +9074,21 @@ _run_with_retry_core() {
 #   (do NOT pass -p or < /dev/null; the helper handles stdin)
 # tmux-pane wrapper: same contract as run_with_retry's wrapper, plus
 # PRD_PANE_JSON=1 for sessionless major calls (validation/fixer): when the pane
-# runs in log mode, `--mode json` is injected after the agent token so the pane
+# runs in log mode, the harness's JSON stream flags are injected so the pane
 # renders the live event stream instead of a silent-until-the-end text dump.
 # (When panes are off — or the caller passed a session id — argv is untouched.)
 run_with_retry_stdin() {
     local _pl="$PRD_PANE_LABEL" _ps="$PRD_PANE_SESSION" _pj="$PRD_PANE_JSON"
     unset PRD_PANE_LABEL PRD_PANE_SESSION PRD_PANE_JSON 2>/dev/null
     if [[ -n "$_pl" ]]; then
-        prd_pane_open "$_pl" "$_ps"
+        prd_pane_open "$_pl" "$_ps" "$2"
         if [[ -n "$PRD_PANE_LOG" && "$_pj" == "1" && "$#" -ge 2 ]]; then
-            set -- "$1" "$2" --mode json "${@:3}"
+            if _prd_agent_is_claude "$2"; then
+                # Keep --output-format as one word for the Claude wrappers.
+                set -- "$1" "$2" --output-format=stream-json --verbose "${@:3}"
+            else
+                set -- "$1" "$2" --mode json "${@:3}"
+            fi
         fi
     fi
     local _log="$PRD_PANE_LOG"
@@ -9143,7 +9178,7 @@ Your original instructions follow.
 run_agent_stdin() {
     local _pl="$PRD_PANE_LABEL" _ps="$PRD_PANE_SESSION"
     unset PRD_PANE_LABEL PRD_PANE_SESSION 2>/dev/null
-    [[ -n "$_pl" ]] && prd_pane_open "$_pl" "$_ps"
+    [[ -n "$_pl" ]] && prd_pane_open "$_pl" "$_ps" "$2"
     local _log="$PRD_PANE_LOG"
     prd_protect_snapshot
     _run_agent_stdin_core "$@"
@@ -9773,7 +9808,7 @@ If you are genuinely blocked, end with {\"result\":\"issue\",\"message\":\"…\"
     PRD_PROTECT_TMP=""
     prd_protect_snapshot
     _out=$(mktemp -t prd-commitfix.XXXXXX 2>/dev/null) || _out=""
-    prd_pane_open "commit-fix $id" "$sid"
+    prd_pane_open "commit-fix $id" "$sid" "$IMPL_AGENT"
     _agent_announce "commit-fix $id" "$IMPL_AGENT" "$sid" ""
     _agent_guard_begin "commit-fix $id" "$IMPL_AGENT" "$sid" "$_out"
     if [[ -n "$_out" ]]; then
@@ -10352,9 +10387,9 @@ fi
 
 # Print current scope configuration
 print -P "%F{cyan}[CONFIG]%f Scope: %F{yellow}$SCOPE%f (Default: subtask)"
-[[ $BREAKDOWN_AGENT != "$AGENT" ]] && print -P "%F{cyan}[CONFIG]%f Breakdown agent: %F{yellow}$BREAKDOWN_AGENT%f"
+[[ $BREAKDOWN_AGENT != "$RESEARCH_AGENT" ]] && print -P "%F{cyan}[CONFIG]%f Breakdown agent: %F{yellow}$BREAKDOWN_AGENT%f"
 [[ "$PRD_TMUX_PANES_ON" == "true" ]] && print -P "%F{cyan}[CONFIG]%f tmux agent panes: %F{yellow}on%f (window $PRD_TMUX_WIN, ${PRD_TMUX_SPLIT} split; disable with --no-tmux-panes)"
-print -P "%F{cyan}[CONFIG]%f Planning agent: %F{yellow}$AGENT%f"
+print -P "%F{cyan}[CONFIG]%f Research agent: %F{yellow}$RESEARCH_AGENT%f"
 print -P "%F{cyan}[CONFIG]%f Implementation agent: %F{yellow}$IMPL_AGENT%f"
 _impl_cmd=$(_agent_resolve "$IMPL_AGENT" --session-id startup -p x)
 print -P "%F{cyan}[CONFIG]%f Implementation agent command: %F{yellow}${_impl_cmd//%/%%}%f"
@@ -10590,16 +10625,16 @@ if [[ "$SKIP_EXECUTION_LOOP" != "true" ]]; then
         print -P "%F{red}[HALT]%f Validation will not run on top of known failures."
         print -P "%F{red}[HALT]%f Failed items:"
         jq -r '[.. | objects | select(.status? == "Failed")] | .[] | "  - \(.id // "?")  \(.title // "")"' "$TASKS_FILE" 2>/dev/null | head -20
-        # Items held by an OPEN escalation wait on a maintainer, not on a re-run:
-        # every restart skips them until `prd task next-failed --retry` hands them back.
+        # Items with an OPEN escalation were escalated by THIS run. They do not
+        # block the next one: starting the pipeline again hands each of them back.
         _halt_held=()
         for _halt_id in $(jq -r '[.. | objects | select(.status? == "Failed")] | .[] | .id // empty' "$TASKS_FILE" 2>/dev/null); do
             _prd_escalation_open "$SESSION_DIR/${_halt_id//./}" && _halt_held+=("$_halt_id")
         done
         if (( ${#_halt_held} )); then
-            print -P "%F{red}[HALT]%f Waiting on a maintainer (open escalation, not re-run by restarts): ${(j:, :)_halt_held}."
-            print -P "%F{red}[HALT]%f   Fix the cause, write <item>/supervisor/HUMAN_NOTES.md if the retry needs guidance, then hand it back:"
-            print -P "%F{red}[HALT]%f   prd task next-failed --retry && prd   (one intentional retry with the escalation and your notes attached)"
+            print -P "%F{red}[HALT]%f Escalated in this run (not re-run within it): ${(j:, :)_halt_held}."
+            print -P "%F{red}[HALT]%f   Fix the cause, write <item>/supervisor/HUMAN_NOTES.md if the retry needs guidance, then just run prd again:"
+            print -P "%F{red}[HALT]%f   prd   (the restart hands each one back: one intentional retry with the escalation and your notes attached)"
         fi
         print -P "%F{cyan}[HALT]%f Fix the root cause, then retry a failed item with:  prd task next-failed --retry && prd"
         [[ -n "$RESEARCH_PID" ]] && kill -TERM "$RESEARCH_PID" 2>/dev/null
@@ -11069,7 +11104,7 @@ Output your JSON verdict now.'
             # pipefail gives us the agent exit status, not tee.
             prd_protect_snapshot
             setopt pipefail
-            prd_pane_open "bug hunt (nudge $nudge_attempt)" "$BUG_HUNT_SESSION_ID"
+            prd_pane_open "bug hunt (nudge $nudge_attempt)" "$BUG_HUNT_SESSION_ID" "$BUG_FINDER_AGENT"
             $BUG_FINDER_AGENT --session-id "$BUG_HUNT_SESSION_ID" -p "$NUDGE_PROMPT" < /dev/null 2>&1 | tee -a "$BUG_HUNT_TRANSCRIPT" >/dev/null
             nudge_rc=$?
             unsetopt pipefail
@@ -11129,6 +11164,7 @@ Output your JSON verdict now.'
                 PRD_FILE="$BUG_RESULTS_FILE" \
                 SCOPE="$BUGFIX_SCOPE" \
                 AGENT="$AGENT" \
+                RESEARCH_AGENT="$RESEARCH_AGENT" \
                 PLAN_DIR="$CURRENT_BUGFIX_SESSION" \
                 PARALLEL_RESEARCH="$PARALLEL_RESEARCH" \
                 RESEARCH_DEPTH="$RESEARCH_DEPTH" \

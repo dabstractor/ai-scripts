@@ -50,6 +50,19 @@ _prd_agent_thinking() {
     print -r -- "${_PRD_PROFILE_ENV[${1}:PI_THINKING]:-$2}"
 }
 
+# The built-in Claude Code wrappers (including when used through a profile).
+_prd_agent_is_claude() {
+    local wrapper=${_PRD_PROFILE_WRAPPERS[$1]:-$1}
+    case "${wrapper:t}" in claude|ccf|cco|ccs|cch) return 0 ;; *) return 1 ;; esac
+}
+
+# Match _cc_agent in ~/.config/zsh/functions.zsh and prd-sv's resolver.
+_prd_claude_session_path() {
+    local hex project="${PWD//[^A-Za-z0-9]/-}"
+    hex=$(print -rn -- "$PWD:$1" | md5sum) || return 1
+    print -r -- "$HOME/.claude/projects/$project/${hex[1,8]}-${hex[9,12]}-4${hex[14,16]}-8${hex[18,20]}-${hex[21,32]}.jsonl"
+}
+
 # A fresh shell cannot inherit these functions. Give it the original specs.
 _prd_restore_agent_specs() {
     local role

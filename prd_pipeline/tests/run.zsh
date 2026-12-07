@@ -13,6 +13,10 @@ print -r -- "== runner tests (tests/test_prd_checks.py) =="
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_prd_checks 2>&1 | tail -3 || rc=1
 print -r -- "== PRD substance (tests/test_prd_substance.py: formatting is always OK, substance is not) =="
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_prd_substance 2>&1 | tail -3 || rc=1
+print -r -- "== supervisor toolbox (tests/test_prd_sv.py) =="
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_prd_sv 2>&1 | tail -3 || rc=1
+print -r -- "== harness pane routing (tests/test_prd_pane.py) =="
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_prd_pane || rc=1
 print -r -- "== orchestration tests (tests/check-gate.zsh) =="
 zsh -f tests/check-gate.zsh 2>&1 | grep -E '^(FAIL|check-gate)' || rc=1
 print -r -- "== restore_tasks_json clobber regression (tests/restore-clobber.zsh) =="

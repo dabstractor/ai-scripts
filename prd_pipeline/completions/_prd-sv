@@ -114,8 +114,8 @@ _prd-sv() {
       _arguments -C \
         '(-h --help)'{-h,--help}'[show usage]' \
         '1:agent role:->role' \
-        '2:work item:->item' \
-        '3:message, @file, or - for stdin:->message' \
+        '2:work item (optional when unambiguous), or message:->item' \
+        '3:message after an explicit item:->message' \
         '--allow-edits[allow edits when re-invoking a stopped agent]' \
         '--follow-up[queue behind the current run]' \
         '--interrupt[abort the current run before delivery]' \

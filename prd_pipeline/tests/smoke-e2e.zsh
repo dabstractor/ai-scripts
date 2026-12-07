@@ -44,12 +44,14 @@ stub_research() {
         local dir=$(print -r -- "$text" | grep -oE '(Store it at|PRP file:) [^ ]+/PRP[.]md' | sed -E 's/^(Store it at|PRP file:) //; s#/PRP[.]md$##' | head -1)
         [[ -n "$dir" ]] || { print -r -- '{"result":"issue","message":"no PRP path in prompt"}'; return 0; }
         mkdir -p "$dir"; print -r -- "# PRP (stub)" > "$dir/PRP.md"
-        print -r -- '{"result":"success"}'
-    elif print -r -- "$text" | grep -q 'Delete the validation artifacts'; then
-        rm -f ./validate.sh ./validation_report.md ./validation_result.json; print -r -- '{"result":"success"}'
-    else
-        print -r -- '{"result":"success"}'
+        print -r -- "research ${dir:t}" >> "$SMOKE_LOG"
     fi
+    print -r -- '{"result":"success"}'
+}
+stub_cleanup() {
+    print -r -- "cleanup" >> "$SMOKE_LOG"
+    rm -f ./validate.sh ./validation_report.md ./validation_result.json
+    print -r -- '{"result":"success"}'
 }
 stub_preflight() {
     _stub_probe stub_preflight && return 0
@@ -123,7 +125,7 @@ run_pipeline() {   # <mode> → runs the real script in the current project; log
     print -r -- "project $PWD" >> "$SMOKE_LOG"
     MATTERMOST_WEBHOOK_URL= PRD_NOTIFY_CAPTURE="$root/log/notify-$mode.txt" \
     HOME="$root/home" STUB_IMPL_MODE="$mode" \
-    AGENT=stub_research BREAKDOWN_AGENT=stub_breakdown IMPL_AGENT=stub_impl VALIDATION_AGENT=stub_val \
+    AGENT=stub_cleanup RESEARCH_AGENT=stub_research BREAKDOWN_AGENT=stub_breakdown IMPL_AGENT=stub_impl VALIDATION_AGENT=stub_val \
     BUG_FINDER_AGENT=stub_val CLASSIFIER_AGENT=stub_val SUPERVISOR_AGENT=stub_supervisor SUPERVISOR_SUMMARY_AGENT=stub_val \
     PREFLIGHT_AGENT=stub_preflight PLAN_DIR="$SESSION" PARALLEL_RESEARCH=true \
     zsh -f "$repo/run-prd.sh" --skip-bug-finding --no-tmux-panes > "$root/log/$mode.log" 2>&1
@@ -138,6 +140,10 @@ rc=$?
 log=$(cat "$root/log/broken.log")
 (( rc == 0 )) || { print -r -- "$log" | tail -40; fail "pipeline exit $rc (expected 0)"; }
 ok "pipeline completed with exit 0"
+grep -qx 'research P1M1T1S1' "$SMOKE_LOG" || fail 'foreground research did not use RESEARCH_AGENT'
+grep -qx 'research P1M1T1S2' "$SMOKE_LOG" || fail 'parallel research did not use RESEARCH_AGENT'
+grep -qx cleanup "$SMOKE_LOG" || fail 'cleanup did not use AGENT'
+ok "RESEARCH_AGENT handles foreground and parallel PRPs; AGENT handles cleanup"
 
 # HARD RULE: the plan preflight runs AFTER RESEARCH, inside the background
 # research chain (while the previous item is being implemented), or NOT AT ALL.
@@ -229,7 +235,7 @@ grep -qF "branch \`$br\`" "$note" || fail "notification lacks the branch"
 grep -qF 'host `' "$note" || fail "notification lacks the host"
 grep -qF "**Session:** \`$proj/$SESSION\`" "$note" || fail "notification lacks the full session dir"
 grep -qF 'pipeline PID ' "$note" || fail "notification lacks the pipeline PID"
-grep -qF "Resume: \`cd $proj && prd task next-failed --retry && prd\`" "$note" || fail "notification's resume line is not runnable as is"
+grep -qF "Resume: fix the cause, then run \`cd $proj && prd\` again" "$note" || fail "notification's resume line is not runnable as is"
 grep -qE 'needs you\*\* — \`[^\`/]+\`' "$note" && fail "notification still leads with a bare directory basename"
 ok "notification identifies the project (root, origin, branch, host, session, PID); resume line is runnable as is"
 print -r -- ""

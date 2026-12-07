@@ -14,16 +14,17 @@ own hang monitor) so nobody has to hand-roll jq over raw session JSONL:
       Every agent this pipeline session has launched: role, item, wrapper
       (= harness + model), session id, kickoff-prompt file, running or not.
 
-  prd-sv say <role> <item|-> <message|@file|->      (aliases: ask, send)
-      Send a message to an agent in ITS OWN session. If the agent is still
-      running (print mode, so nothing can type into it), the message goes to
-      its live inbox and is delivered by the prd-inbox.ts Pi extension as a
-      user message: a steer (default) lands after the agent's current tool
-      call; --follow-up waits for its run to finish; --interrupt aborts the
-      run first. --wait blocks for the delivery ack.
-      If the agent is NOT running, `ask` re-invokes it with its original
-      wrapper/model, session and kickoff prompt and prints the reply.
-      Roles: impl, research, breakdown, delta.
+  prd-sv say <role> [item|-] <message|@file|->     (aliases: ask, send)
+      Send a message to an agent in ITS OWN session. Omit item when exactly
+      one agent of that role is running; it is selected automatically (ask/send
+      can also select a sole stopped registration). If the agent is running
+      (print mode, so nothing can type into it), the message goes to its live
+      inbox and is delivered by the prd-inbox.ts Pi extension as a user message:
+      a steer (default) lands after the agent's current tool call; --follow-up
+      waits for its run to finish; --interrupt aborts the run first. --wait
+      blocks for the delivery ack. If the agent is NOT running, `ask` re-invokes
+      it with its original wrapper/model, session and kickoff prompt and prints
+      the reply. Roles: impl, research, breakdown, delta.
 
   prd-sv procs <tag>            process tree of a running (tagged) agent
   prd-sv probe --tag T ...      hang heuristics as JSON (used by the monitor)
@@ -349,10 +350,27 @@ def registry_entries():
     return out
 
 
-def find_entry(role, item):
-    key = (item or "-").replace(".", "")
+def find_entry(role, item, live_only=False):
     cands = [e for e in registry_entries() if e.get("role") == role]
-    if role in ("breakdown", "delta") and cands:
+    if not cands:
+        die("no '%s' agents registered in the active PRD session (see: prd-sv agents)" % role, 1)
+    if item is None:
+        running = [e for e in cands if e.get("tag") and tagged_pids(e["tag"])]
+        if len(running) == 1:
+            return running[0]
+        if len(running) > 1:
+            items = ", ".join(e.get("item") or "-" for e in running)
+            die("multiple '%s' agents are running (%s); specify the item ID" % (role, items), 2)
+        if live_only:
+            die("no '%s' agent is currently running; specify an item with `prd-sv ask` "
+                "to re-invoke a stopped agent" % role, 3)
+        if len(cands) == 1:
+            return cands[0]
+        items = ", ".join(e.get("item") or "-" for e in cands)
+        die("no '%s' agent is running and several are registered (%s); specify the item ID"
+            % (role, items), 2)
+    key = item.replace(".", "")
+    if role in ("breakdown", "delta"):
         return max(cands, key=lambda e: e.get("started", 0))
     exact = [e for e in cands if e.get("key") == key or e.get("item") == item]
     if exact:
@@ -450,8 +468,15 @@ def live_deliver(e, a, msg):
 
 
 def cmd_ask(a):
-    e = find_entry(a.role, a.item)
-    msg = a.message
+    item, msg = a.item, a.message
+    if msg is None:
+        if item is None:
+            die("message required (usage: prd-sv %s %s [item] <message>)"
+                % (cmd_name(), a.role), 2)
+        # With only one positional after role, argparse cannot know whether it
+        # is an item or the message. Treat it as the message and infer the item.
+        item, msg = None, item
+    e = find_entry(a.role, item, live_only=(cmd_name() == "say"))
     if msg == "-":
         msg = sys.stdin.read()
     elif msg.startswith("@"):
@@ -469,7 +494,7 @@ def cmd_ask(a):
         # session is `ask`'s job and must never happen by accident.
         die("that agent is not running (tag %s has no live process). To re-invoke it in "
             "its own session use: prd-sv ask %s %s <message>"
-            % (e.get("tag"), a.role, a.item), 3)
+            % (e.get("tag"), a.role, e.get("item") or "-"), 3)
     head = ["[MESSAGE FROM THE PIPELINE SUPERVISOR]",
             "The pipeline supervisor is investigating a failure and needs your input."]
     if not a.allow_edits:
@@ -786,8 +811,10 @@ def main():
     p = sub.add_parser("say", aliases=["ask", "send"],
                        help="message an agent: live inbox when running, re-invoke when not")
     p.add_argument("role", choices=["impl", "research", "breakdown", "delta"])
-    p.add_argument("item")
-    p.add_argument("message")
+    p.add_argument("item", nargs="?", metavar="item|message",
+                   help="work item, or the message when the item can be inferred")
+    p.add_argument("message", nargs="?",
+                   help="message text, @file, or - for stdin")
     p.add_argument("--allow-edits", action="store_true",
                    help="(not-running path) let the agent edit files")
     p.add_argument("--follow-up", action="store_true",

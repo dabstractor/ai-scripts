@@ -1,13 +1,17 @@
 #!/usr/bin/env zsh
-# Regression: an escalated item stays BLOCKED across pipeline restarts.
+# Regression: an open escalation never BLOCKS a pipeline restart.
 #
 # Runs the REAL run-prd.sh with stub agents (fake HOME) at TASK scope, the shape
 # of the plan that exposed the bug (a Failed Task whose subtasks are Planned):
 #   run 1  the agent reports a terminal issue; the supervisor escalates
 #           (decision_1.json: escalate) -> item Failed, supervisor/ESCALATION.md
-#   run 2  a plain restart, with the agent session holding history exactly as pi
-#           leaves it: NO agent launch, NO supervisor round, NO new decision file.
-#           The escalation is history, not a live interruption to RESUME.
+#   run 2  a plain restart while the cause is NOT fixed: the restart itself hands
+#           the item back - ONE dispatch, an intentional retry whose prompt
+#           carries the escalation (never the stale RESUME framing); it fails
+#           again -> one supervisor round, a NEW escalation, the run-1 file kept
+#           in history, and no second dispatch within that run.
+#   run 2b tasks.json edited around it (a raw tsk reset): the escalation file is
+#           what counts - still handed back, still ONE dispatch.
 #   run 3  the maintainer writes supervisor/HUMAN_NOTES.md and hands the item back
 #           with `prd task next-failed --retry`: exactly ONE dispatch, an
 #           intentional retry whose prompt carries the escalation and the notes.
@@ -182,7 +186,7 @@ grep -q '^"## Human handoff"' "$PROMPT_DIR/supervisor.md" || fail "$log" "run 1:
 [[ "$(grep '^## ' "$item/supervisor/ESCALATION.md" | tail -1)" == "## Human handoff" ]] || fail "$log" "run 1: Human handoff is not the final escalation section"
 grep -q "\*\*Repository:\*\* \`$root/project\`" "$item/supervisor/ESCALATION.md" || fail "$log" "run 1: final handoff does not identify the repository"
 grep -q 'Only a maintainer can authorize another full gate run' "$item/supervisor/ESCALATION.md" || fail "$log" "run 1: final handoff omits why the supervisor escalated"
-sed -e '/^[[:space:]]*$/d' -e 's/^[[:space:]]*//' "$item/supervisor/ESCALATION.md" | tail -1 | grep -qF "cd $root/project && prd task next-failed --retry && prd" || fail "$log" "run 1: escalation does not end with the exact resume command"
+sed -e '/^[[:space:]]*$/d' -e 's/^[[:space:]]*//' "$item/supervisor/ESCALATION.md" | tail -1 | grep -qF "cd $root/project && prd\`" || fail "$log" "run 1: escalation does not end with the exact resume command (a plain prd restart)"
 [[ "$(jq -r '.action' "$item/supervisor/decision_1.json")" == escalate ]] || fail "$log" "run 1: decision_1.json is not an escalation"
 [[ "$(status P1.M1.T1)" == Failed ]] || fail "$log" "run 1: the escalated item is $(status P1.M1.T1), expected Failed"
 [[ "$(status P1.M1.T2)" == Complete ]] || fail "$log" "run 1: the independent item did not finish (status $(status P1.M1.T2))"
@@ -192,29 +196,45 @@ ok "terminal issue -> one supervisor round -> escalate: item Failed, ESCALATION.
 cp "$item/supervisor/ESCALATION.md" "$root/escalation-run1.md"
 seed_session "$root/project" prd-impl-P1M1T1
 
-# --- run 2: plain restart while the escalation is unresolved ------------------
+# --- run 2: plain restart, the cause NOT fixed -------------------------------
 run_pipeline escalate run2; rc=$?
 log="$root/log/run2.log"
-(( rc == 1 )) || fail "$log" "run 2: expected exit 1 (the item is still Failed: HALT gate), got $rc"
-(( $(n_impl P1M1T1) == 0 )) || fail "$log" "restart: the escalated item was dispatched again ($(( $(n_impl P1M1T1) )) launch(es)); an unresolved escalation must not become a live RESUME"
-grep -q 'SUPERVISOR WOKEN' "$SMOKE_LOG" && fail "$log" "restart: the supervisor was woken for the same blocker"
-[[ -s "$item/supervisor/decision_2.json" ]] && fail "$log" "restart: a duplicate escalation (decision_2.json) was written"
-cmp -s "$item/supervisor/ESCALATION.md" "$root/escalation-run1.md" || fail "$log" "restart: ESCALATION.md was rewritten"
-[[ "$(status P1.M1.T1)" == Failed ]] || fail "$log" "restart: the item left the Failed state ($(status P1.M1.T1))"
-log_has "$log" "[ESCALATED] P1.M1.T1 is waiting on a maintainer" || fail "$log" "restart: the log does not say the item is held by an open escalation"
-log_has "$log" "prd task next-failed --retry" || fail "$log" "restart: the log does not say how to hand the item back"
-ok "restart with an open escalation: no agent launch, no supervisor round, no duplicate escalation, item still Failed"
+(( rc == 1 )) || fail "$log" "run 2: expected exit 1 (the retry failed again: HALT gate), got $rc"
+(( $(n_impl P1M1T1) == 1 )) || fail "$log" "restart: expected ONE dispatch (the hand-back retry), got $(n_impl P1M1T1)"
+log_has "$log" "[RETRY] P1.M1.T1: open escalation from an earlier run" || fail "$log" "restart: the log does not say the restart hands the item back"
+prompt=$(last_prompt P1M1T1)
+grep -q 'RETRY AFTER ESCALATION' <<< "$prompt" || fail "$log" "restart: the dispatch is not framed as an intentional retry after an escalation"
+grep -q 'cut off while you were mid-flight' <<< "$prompt" && fail "$log" "restart: the dispatch reused the stale interruption prompt"
+grep -q 'Both permitted full-gate runs are spent' <<< "$prompt" || fail "$log" "restart: the prompt does not carry the escalation"
+grep -q 'WITHOUT written guidance' <<< "$prompt" || fail "$log" "restart: with no HUMAN_NOTES.md the prompt must say nothing beyond the PRP is authorized"
+grep -q 'SUPERVISOR WOKEN' "$SMOKE_LOG" || fail "$log" "restart: the failed retry never reached the supervisor"
+[[ -s "$item/supervisor/decision_2.json" ]] || fail "$log" "restart: the failed retry did not produce a new decision (decision_2.json)"
+[[ -s "$item/supervisor/ESCALATION.md" ]] || fail "$log" "restart: the failed retry did not raise a new escalation"
+[[ "$(jq -r '.action' "$item/supervisor/decision_2.json")" == escalate ]] || fail "$log" "restart: decision_2.json is not an escalation"
+[[ "$(status P1.M1.T1)" == Failed ]] || fail "$log" "restart: the re-escalated item is $(status P1.M1.T1), expected Failed"
+[[ ! -e "$item/supervisor/ESCALATION.resolved.md" ]] || fail "$log" "restart: the handed-back escalation is still pending after its retry was dispatched"
+arch=("$item/supervisor/escalations/"*-dispatched-ESCALATION.md(N))
+(( ${#arch} == 1 )) || fail "$log" "restart: expected the dispatched escalation archived once, got ${#arch}"
+cmp -s "${arch[1]}" "$root/escalation-run1.md" || fail "$log" "restart: the archived escalation is not the run-1 text"
+log_has "$log" "[HALT] Escalated in this run" || fail "$log" "restart: the HALT gate does not name the escalation as this run's"
+log_has "$log" "then just run prd again" || fail "$log" "restart: the HALT gate does not say a plain restart resumes"
+ok "restart with an open escalation (cause unfixed): handed back, ONE intentional retry carrying the escalation, re-escalated once; run-1 escalation archived"
 
-# --- run 2b: tasks.json edited around the hand-back (a raw tsk reset) -------
-# The block is the escalation file, not the status: a reset that did not go
-# through `prd task next-failed --retry` changes nothing.
+# --- run 2b: tasks.json edited around it (a raw tsk reset) -------------------
+# The escalation file is what hands the item back, not the status: a reset that
+# did not go through `prd task next-failed --retry` changes nothing - ONE
+# dispatch as the intentional retry, never a bare Failed item's RESUME.
+cp "$item/supervisor/ESCALATION.md" "$root/escalation-run2.md"
 (cd "$root/project" && tsk -f "$SESSION/tasks.json" update P1.M1.T1 Planned >/dev/null)
 run_pipeline escalate run2b; rc=$?
 log="$root/log/run2b.log"
-(( $(n_impl P1M1T1) == 0 )) || fail "$log" "out-of-band reset: the item was dispatched although its escalation is open"
-[[ "$(status P1.M1.T1)" == Failed ]] || fail "$log" "out-of-band reset: the open escalation did not restore Failed ($(status P1.M1.T1))"
-cmp -s "$item/supervisor/ESCALATION.md" "$root/escalation-run1.md" || fail "$log" "out-of-band reset: ESCALATION.md was rewritten"
-ok "out-of-band status reset with an open escalation: still no launch, item restored to Failed, escalation untouched"
+(( $(n_impl P1M1T1) == 1 )) || fail "$log" "out-of-band reset: expected ONE dispatch (the hand-back retry), got $(n_impl P1M1T1)"
+grep -q 'RETRY AFTER ESCALATION' <<< "$(last_prompt P1M1T1)" || fail "$log" "out-of-band reset: the dispatch was not the intentional retry after an escalation"
+[[ -s "$item/supervisor/ESCALATION.md" ]] || fail "$log" "out-of-band reset: the failed retry did not raise a new escalation"
+[[ "$(status P1.M1.T1)" == Failed ]] || fail "$log" "out-of-band reset: the re-escalated item is $(status P1.M1.T1), expected Failed"
+arch=("$item/supervisor/escalations/"*-dispatched-ESCALATION.md(N))
+cmp -s "${arch[-1]}" "$root/escalation-run2.md" || fail "$log" "out-of-band reset: the dispatched escalation is not the run-2 text"
+ok "out-of-band status reset with an open escalation: still handed back (ONE dispatch), re-escalated, the earlier escalation archived"
 
 # --- run 3: the maintainer resolves it and hands the item back ---------------
 print -r -- "# Resolution"$'\n'$'\n'"Run 1 failed on postgres-test DNS and run 2 was killed by the Docker cleanup." \
@@ -233,7 +253,7 @@ log="$root/log/run3.log"
 (( rc == 0 )) || fail "$log" "run 3: expected exit 0, got $rc"
 (( $(n_impl P1M1T1) == 1 )) || fail "$log" "resolution: expected exactly ONE retry dispatch, got $(n_impl P1M1T1)"
 grep -q 'SUPERVISOR WOKEN' "$SMOKE_LOG" && fail "$log" "resolution: the supervisor was woken although the maintainer resolved the blocker"
-[[ -s "$item/supervisor/decision_2.json" ]] && fail "$log" "resolution: a duplicate escalation (decision_2.json) was written"
+[[ -s "$item/supervisor/decision_4.json" ]] && fail "$log" "resolution: a duplicate escalation (decision_4.json) was written"
 prompt=$(last_prompt P1M1T1)
 grep -q 'RETRY AFTER ESCALATION' <<< "$prompt" || fail "$log" "resolution: the retry is not framed as an intentional retry after an escalation"
 grep -q 'cut off while you were mid-flight' <<< "$prompt" && fail "$log" "resolution: the retry reused the stale interruption prompt"
@@ -241,7 +261,7 @@ grep -q 'Both permitted full-gate runs are spent' <<< "$prompt" || fail "$log" "
 grep -q 'ONE additional full gate run on the protected runner' <<< "$prompt" || fail "$log" "resolution: the prompt does not carry the maintainer's resolution"
 [[ "$(status P1.M1.T1)" == Complete ]] || fail "$log" "run 3: the retried item is $(status P1.M1.T1), expected Complete"
 [[ ! -e "$item/supervisor/ESCALATION.md" && ! -e "$item/supervisor/ESCALATION.resolved.md" ]] || fail "$log" "resolution: a dispatched escalation is still open/pending"
-(( $(ls "$item/supervisor/escalations"/*-ESCALATION.md 2>/dev/null | wc -l) == 1 )) || fail "$log" "resolution: the dispatched escalation was not archived"
+(( $(ls "$item/supervisor/escalations"/*-ESCALATION.md 2>/dev/null | wc -l) == 3 )) || fail "$log" "resolution: the dispatched escalations were not all archived (expected 3)"
 ok "explicit resolution -> ONE intentional retry carrying the escalation and HUMAN_NOTES.md; no supervisor, item Complete, escalation archived"
 
 # --- run 4: a genuine mid-flight interruption still resumes ------------------

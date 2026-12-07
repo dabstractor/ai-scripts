@@ -311,7 +311,9 @@ becomes
 so the next
 .B prd
 dispatches exactly one intentional retry instead of restoring the item to
-Failed. See SUPERVISOR below.
+Failed. A plain restart does the same by itself: the next
+.B prd
+run hands an open escalation back without this command. See SUPERVISOR below.
 .IP
 Examples:
 .B run-prd.sh task status
@@ -695,8 +697,9 @@ Force live agent viewer panes on (env
 .BR PRD_TMUX_PANES=on ).
 Inside tmux, every major agent call (breakdown, delta, research,
 implementation, validation, fixer, bug hunt) gets a read-only pane next to
-the pipeline pane, which closes when that call ends. Short helper calls
-(commits, cleanup, classifiers) get no pane.
+the pipeline pane, which closes when that call ends. The viewer supports Pi
+and the configured Claude Code wrappers. Short helper calls (commits, cleanup,
+classifiers) get no pane.
 Forcing works even when the script is not running in a tmux pane, as long
 as a tmux server is reachable.
 .TP
@@ -955,27 +958,31 @@ decision, the item is escalated. To resume after an escalation: fix the cause,
 optionally write
 .B supervisor/HUMAN_NOTES.md
 (handed to the supervisor and to the implementing agent), then run
-.BR "prd task next\-failed \-\-retry && prd" .
+.B prd
+again.
 .PP
-An escalation is a durable block, not an interruption. While
+An escalation holds its item for the rest of the run that raised it; it never
+blocks a restart. While
 .B supervisor/ESCALATION.md
-exists, every pipeline run skips the item without launching an agent, waking
-a supervisor or writing a new decision \- however often the pipeline is
-restarted, and whatever
+exists the item stays Failed within that run \- it is not dispatched a second
+time or re\-escalated, whatever
 .B tasks.json
-says (the item is kept Failed). It is never replayed as a mid-flight RESUME.
-.B prd task next\-failed \-\-retry
-resets the item (at any scope: the command finds Failed phases, milestones and
-tasks too, which
-.B tsk next\-failed
-alone does not) and moves the escalation to
-.BR supervisor/ESCALATION.resolved.md .
-The next run then dispatches exactly ONE intentional retry whose prompt
+says, and it is never replayed as a mid\-flight RESUME. The next
+.B prd
+run is the hand\-back: the escalation moves to
+.BR supervisor/ESCALATION.resolved.md ,
+the item is reset to Planned and the run dispatches exactly ONE intentional
+retry whose prompt
 carries that escalation and
 .BR HUMAN_NOTES.md ,
 and says what the notes authorize: an allowance they state explicitly (one
 more run of a gate whose budget was spent, a named protected runner) replaces
 that limit for the attempt; with no notes nothing beyond the PRP is granted.
+.B prd task next\-failed \-\-retry
+does the same ahead of the run, and also finds Failed phases, milestones and
+tasks, which
+.B tsk next\-failed
+alone does not.
 Once dispatched the escalation is archived under
 .B supervisor/escalations/
 and a restart mid-retry is an ordinary interruption again.
@@ -1290,9 +1297,8 @@ when its
 has no item in Planned, Researching, Ready or Implementing (Failed counts as
 terminal). An item with an open escalation
 .RB ( supervisor/ESCALATION.md )
-is skipped by every run \- never dispatched, never re\-escalated \- until
-.B prd task next\-failed \-\-retry
-hands it back; see SUPERVISOR above.
+is handed back by the next run \- one intentional retry, re\-escalated if it
+fails again; see SUPERVISOR above.
 .PP
 Task statuses, managed by
 .BR tsk (1):
@@ -1520,8 +1526,15 @@ which the script sources at startup.
 .B AGENT
 Default
 .BR piz .
-Research / PRP writing (including background research), post-breakdown file
-cleanup, and removal of validation artifacts.
+Post-breakdown cleanup, removal of validation artifacts, and the default
+wrapper for
+.BR RESEARCH_AGENT .
+.TP
+.B RESEARCH_AGENT
+Defaults to
+.BR AGENT .
+Writes PRPs and handles research on both the foreground and parallel paths.
+This setting follows the run into the automatic bug-fix sub-run.
 .TP
 .B BREAKDOWN_AGENT
 Default
