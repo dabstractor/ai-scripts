@@ -168,7 +168,7 @@ LIMITS  (seconds / counts)
   SUPERVISOR_MAX_ROUNDS=3    interventions per item before escalating
   SUPERVISOR_TIMEOUT=2700    one diagnosis;  SUPERVISOR_REBREAKDOWN_MAX=2 per session
   SUPERVISOR_SUMMARY_TIMEOUT=300    watchdog for the handoff summarizer
-  SUPERVISOR_SUMMARY_EAGER=true  summarize a supervisor session the moment
+  SUPERVISOR_SUMMARY_EAGER=false set true to summarize a supervisor session the moment
                          its item's supervision ends (ready in advance for the
                          next supervisor, incl. the next run) instead of only
                          when the next session is invoked   [SUPERVISOR_SUMMARY_EAGER]
@@ -194,7 +194,7 @@ PROJECT CHECKS  (run by the ORCHESTRATOR after each agent exits; see the manual)
                          changed). No file = nothing is verified by the pipeline
                          (reported as such, never as a pass, never an escalation).
   CHECK_TIMEOUT=1800    seconds per attempt (0 = off; a check's own timeout wins)
-  CHECK_RETRY_MAX=1     interruptions (timeout/external kill) retried per run;
+  CHECK_RETRY_MAX=5     interruptions (timeout/external kill) retried per run;
                          a FAILED check is never retried, it goes to the fix loop
   CHECK_KILL_AFTER=30   SIGTERM -> SIGKILL grace for a timed-out check
   CHECK_FIX_MAX=3       fix rounds by the SAME agent (exact command + output in
@@ -827,7 +827,7 @@ SUPERVISOR_SUMMARY_TIMEOUT="${SUPERVISOR_SUMMARY_TIMEOUT:-300}"
 # supervisor (this run or the next) starts with the summary already on disk
 # instead of racing it. Background summarizers serialize; either way nothing
 # ever blocks the pipeline.
-SUPERVISOR_SUMMARY_EAGER="${SUPERVISOR_SUMMARY_EAGER:-true}"
+SUPERVISOR_SUMMARY_EAGER="${SUPERVISOR_SUMMARY_EAGER:-false}"
 # Per-run uniqueness for supervisor session ids (see supervise_failure).
 PRD_SUP_RUN_TAG="$(date +%Y%m%d%H%M%S)-$$"
 # Wrappers a supervisor may hand a retry to (space-separated function names).
@@ -859,7 +859,7 @@ PRD_SUPERVISOR_THINKING=$(_prd_agent_thinking "$SUPERVISOR_AGENT" xhigh)
 # retried within CHECK_RETRY_MAX and never recorded as a code failure.
 CHECKS_FILE="${CHECKS_FILE:-.prd/checks.json}"
 CHECK_TIMEOUT="${CHECK_TIMEOUT:-1800}"          # seconds per attempt (0 = off)
-CHECK_RETRY_MAX="${CHECK_RETRY_MAX:-1}"         # interruptions (timeout/external kill) retried per run
+CHECK_RETRY_MAX="${CHECK_RETRY_MAX:-5}"         # interruptions (timeout/external kill) retried per run
 CHECK_KILL_AFTER="${CHECK_KILL_AFTER:-30}"      # SIGTERM -> SIGKILL grace for a timed-out check
 CHECK_FIX_MAX="${CHECK_FIX_MAX:-3}"             # fix rounds by the SAME agent before the supervisor
 CHECK_DEFER="${CHECK_DEFER:-}"                 # comma list: subtask checks to defer to the final gate for THIS run
@@ -867,7 +867,7 @@ CHECK_SHELL="${CHECK_SHELL:-}"                 # shell for check commands (defau
 for _prd_num in CHECK_TIMEOUT CHECK_RETRY_MAX CHECK_KILL_AFTER CHECK_FIX_MAX; do
     if [[ "${(P)_prd_num}" != <-> ]]; then
         case $_prd_num in
-            CHECK_TIMEOUT) _prd_val=1800 ;; CHECK_RETRY_MAX) _prd_val=1 ;;
+            CHECK_TIMEOUT) _prd_val=1800 ;; CHECK_RETRY_MAX) _prd_val=5 ;;
             CHECK_KILL_AFTER) _prd_val=30 ;; CHECK_FIX_MAX) _prd_val=3 ;;
         esac
         print -P "%F{yellow}[WARN]%f ${_prd_num}=${(P)_prd_num} is not a number — using $_prd_val."

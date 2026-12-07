@@ -191,7 +191,9 @@ class Lifecycle(RunnerCase):
         self.assertEqual(result["failed"], [])
         self.assertEqual(self.pids(), [], "the cancelled check must be killed")
 
-    def test_external_kill_is_recorded_as_cancelled_not_failed(self):
+    def test_external_kill_is_an_interruption_not_a_code_failure(self):
+        """A check killed by something other than the runner's own shutdown is an
+        interruption (outcome `timeout`, retried within budget), never `failed`."""
         config = self.sleeper(retry_max=0)
         result_path = os.path.join(self.root, "r.json")
         proc = self.spawn(config, result_path)
@@ -202,8 +204,48 @@ class Lifecycle(RunnerCase):
         proc.wait(timeout=10)
         self.assertEqual(proc.returncode, 2)
         result = self.result("r.json")
-        self.assertEqual(result["checks"][0]["outcome"], "cancelled")
+        self.assertEqual(result["outcome"], "interrupted")
+        self.assertEqual(result["checks"][0]["outcome"], "timeout")
         self.assertEqual(result["checks"][0]["exit_code"], -9)
+        self.assertEqual(result["failed"], [])
+
+    def test_make_wrapped_signal_is_an_interruption_not_a_code_failure(self):
+        """`make check` whose recipe is SIGTERM'd exits 2 with \"Error 143\" in
+        its log: an interruption (retried), never `failed`. Regression: this
+        was recorded `failed` and sent the item to the fix loop."""
+        marker = os.path.join(self.root, "attempt")
+        config = write_config(self.root, [
+            {"name": "gate", "retry_max": 1, "command":
+             "if [ ! -f %s ]; then touch %s; echo 'Checking... (output pending)'; "
+             "echo 'make: *** [Makefile:297: check] Error 143'; exit 2; fi" % (marker, marker)}])
+        rc, result = self.run_checks(config)
+        self.assertEqual(rc.returncode, 0)
+        self.assertEqual(result["checks"][0]["outcome"], "passed")
+        self.assertEqual(result["checks"][0]["attempts"], 2)
+        self.assertEqual([a["outcome"] for a in result["checks"][0]["attempts_detail"]],
+                         ["timeout", "passed"])
+        self.assertIn("killed by signal 15", result["checks"][0]["attempts_detail"][0]["reason"])
+
+    def test_shell_reexited_signal_is_an_interruption(self):
+        """bash re-exits a SIGTERM'd foreground child as 143: same treatment."""
+        marker = os.path.join(self.root, "attempt")
+        config = write_config(self.root, [
+            {"name": "gate", "retry_max": 1, "command":
+             "if [ ! -f %s ]; then touch %s; exit 143; fi" % (marker, marker)}])
+        rc, result = self.run_checks(config)
+        self.assertEqual(rc.returncode, 0)
+        self.assertEqual(result["checks"][0]["outcome"], "passed")
+        self.assertEqual(result["checks"][0]["attempts"], 2)
+
+    def test_plain_make_exit_2_stays_a_code_failure(self):
+        """make's exit 2 for an ordinary recipe failure is not mistaken for a kill."""
+        config = write_config(self.root, [
+            {"name": "gate", "command": "echo 'make: *** [Makefile:1: x] Error 1'; exit 2"}])
+        rc, result = self.run_checks(config)
+        self.assertEqual(rc.returncode, 1)
+        self.assertEqual(result["outcome"], "failed")
+        self.assertEqual(result["checks"][0]["outcome"], "failed")
+        self.assertEqual(result["checks"][0]["attempts"], 1)
 
 
 class NoChecks(RunnerCase):

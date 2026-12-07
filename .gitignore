@@ -1,1 +1,2 @@
 tasks/node_modules
+/prd_pipeline/__pycache__

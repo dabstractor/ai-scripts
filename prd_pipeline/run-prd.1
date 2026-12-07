@@ -1612,12 +1612,11 @@ Watchdog for the supervisor handoff summarizer. Default
 .TP
 .B SUPERVISOR_SUMMARY_EAGER
 Default
-.BR true .
-A supervisor session is summarized in the background the moment its item's
-supervision ends (rather than only when the next supervisor session is
-invoked), so the next supervisor starts with the summary already in the
-handoff file. Set false for lazy summarization. Costs one summarizer call
-per supervised item even when no successor ever reads it.
+.BR false .
+By default, a supervisor session is summarized when the next supervisor
+session is invoked. Set true to summarize in the background as soon as the
+item's supervision ends, so the summary is ready in the handoff file. This
+costs one summarizer call per supervised item even when no successor reads it.
 .TP
 .B RESEARCH_DEPTH
 How many items ahead
@@ -1694,7 +1693,7 @@ wins.
 .TP
 .B CHECK_RETRY_MAX
 Interruptions (timeout, external kill) retried per check run. Default
-.BR 1 .
+.BR 5 .
 .TP
 .B CHECK_KILL_AFTER
 Grace between SIGTERM and SIGKILL for a timed-out or cancelled check. Default

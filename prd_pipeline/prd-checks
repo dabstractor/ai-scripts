@@ -35,7 +35,7 @@ Configuration (CHECKS_FILE, default .prd/checks.json in the project root):
 
   {
     "version": 1,
-    "policy": {"timeout": 1800, "retry_max": 1, "kill_after": 30},
+    "policy": {"timeout": 1800, "retry_max": 5, "kill_after": 30},
     "checks": [
       {"name": "typecheck", "command": "npm run typecheck",
        "stage": "subtask", "required": true, "paths": ["**/*.ts"]},
@@ -106,6 +106,36 @@ def _number(value, what, minimum=0, default=None, allow_zero=True):
     if value < minimum or (value == 0 and not allow_zero):
         raise ConfigError("%s must be >= %s, got %r" % (what, minimum, value))
     return value
+
+
+# Exit statuses a wrapper reports for a child that died by signal. bash re-exits
+# 128+signal; GNU make prints "make: *** [Makefile:N: target] Error 143" (or
+# "Terminated") and itself exits 2. Both arrive at wait() as an ordinary
+# non-zero status, so a killed gate was recorded `failed` and went to the fix
+# loop as a code failure instead of being retried as the interruption it is.
+_SIGNAL_EXITS = {129: 1, 130: 2, 137: 9, 143: 15}       # HUP INT KILL TERM
+_MAKE_SIGNAL = re.compile(rb"make: \*\*\* \[[^\]]*\] (?:Error (1(?:29|30|37|43))|Terminated)\s*(?:\r?\n|$)")
+
+
+def wrapped_signal(rc, log_path):
+    """The signal a check's child died by when bash/make reported it as a plain
+    exit status; None when rc is an ordinary failure."""
+    if rc in _SIGNAL_EXITS:
+        return _SIGNAL_EXITS[rc]
+    if rc != 2 or not log_path or not os.path.exists(log_path):
+        return None
+    try:
+        with open(log_path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - 4096))
+            tail = fh.read()
+    except OSError:
+        return None
+    found = _MAKE_SIGNAL.search(tail)
+    if not found:
+        return None
+    return int(found.group(1)) - 128 if found.group(1) else 15
 
 
 def _string_list(value, what):
@@ -290,7 +320,7 @@ class Runner:
     def __init__(self, args, policy):
         self.timeout = _number(args.timeout, "--timeout", 0, policy.get("timeout") or 1800)
         retry_max = args.retry_max if args.retry_max is not None else policy.get("retry_max")
-        self.retry_max = 1 if retry_max is None else int(retry_max)
+        self.retry_max = 5 if retry_max is None else int(retry_max)
         self.kill_after = _number(args.kill_after, "--kill-after", 1, policy.get("kill_after") or 30)
         shell = args.shell or policy.get("shell")
         if not shell:
@@ -404,11 +434,17 @@ class Runner:
             elif rc is None:
                 outcome, reason = "error", "no exit status"
             elif rc < 0:
-                outcome, reason = "cancelled", "killed by signal %d" % -rc
+                # Not our shutdown (cancel_requested above): an external kill is
+                # an interruption like a timeout - retried, never a code failure.
+                outcome, reason = "timeout", "killed by signal %d" % -rc
             elif rc == 0:
                 outcome, reason = "passed", ""
             else:
-                outcome, reason = "failed", "exit %d" % rc
+                sig = wrapped_signal(rc, log_path)
+                if sig is not None:
+                    outcome, reason = "timeout", "killed by signal %d (exit %d)" % (sig, rc)
+                else:
+                    outcome, reason = "failed", "exit %d" % rc
             record["exit_code"] = rc
             record["outcome"], record["reason"] = outcome, reason
             record["log"] = log_path
