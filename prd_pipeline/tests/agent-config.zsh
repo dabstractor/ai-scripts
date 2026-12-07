@@ -45,4 +45,19 @@ assert_equal "$("$LITERAL_AGENT" <<<'literal')" 'outer|$(print unexpected)|outer
 
 assert_equal "$(_prd_restore_agent_specs; zsh -fc 'print -r -- "$BREAKDOWN_AGENT"')" \
     'PI_PROVIDER=codex-2 PI_MODEL="model name" PI_THINKING=high stub'
+# A child run-prd.sh (bugfix breakdown, delta re-exec) inherits the role
+# variable as the parent's profile name, without the profile function. It must
+# recover the original spec, not fail with "command not found".
+export BREAKDOWN_AGENT
+child=$(zsh -fc '
+    source "$1/agent-config.zsh" || exit 1
+    stub() { local prompt; IFS= read -r prompt; print -r -- "$PI_PROVIDER|$PI_THINKING|$prompt"; }
+    _prd_configure_agent BREAKDOWN_AGENT || exit 1
+    "$BREAKDOWN_AGENT" <<<"child prompt"' zsh "${0:A:h:h}" 2>&1)
+assert_equal "$child" 'codex-2|high|child prompt'
+child=$(env -u _PRD_SPEC_BREAKDOWN_AGENT zsh -fc '
+    source "$1/agent-config.zsh" || exit 1
+    _prd_configure_agent BREAKDOWN_AGENT' zsh "${0:A:h:h}" 2>&1)
+[[ "$child" == *"internal agent profile of a parent run"* ]] || { print -ru2 -- "Expected a clear error for an orphaned profile, got ${(qq)child}"; exit 1; }
+
 print -r -- 'agent-config: all tests passed'

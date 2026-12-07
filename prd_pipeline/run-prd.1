@@ -218,6 +218,41 @@ that revision (a blocked gate keeps the validation files in the working tree,
 commits nothing and exits 1). The three files are copied into the session
 directory and removed from the working tree (kept in place if the fixer did
 not finish). A final commit follows unless the fixer failed.
+.IP
+.B Checkpoint.
+Validation and the fixer run under named sessions
+.RI ( prd\-validate\- session \- fp ,
+.IR prd\-fix\- session \- fp )
+and their output is kept in
+.BI <session>/validation/ *.log\fR.
+As soon as validation finishes, its three files are saved to
+.B <session>/validation/
+with
+.B checkpoint.json
+(status
+.BR validated ,
+.BR clean ,
+.B fixing
+or
+.BR fixed ,
+plus a fingerprint of the code with the plan directory excluded).
+A later run on the same code skips the final gate and the validation agent:
+.B validated
+or
+.B fixing
+re-runs only the fixer (resuming its session; a
+.B fixing
+checkpoint is reused even though the interrupted fixer's edits changed the
+code),
+.B clean
+and
+.B fixed
+go straight to the bug hunt. If validation writes no report, the same session
+is asked for it (up to
+.BR VALIDATION_NUDGE_MAX ,
+default 3) and the run stops instead of continuing as if clean.
+.BR \-\-revalidate
+ignores the checkpoint.
 .TP
 .B 7. Bug hunt
 The
@@ -236,6 +271,17 @@ at
 Explicit clean verdict:
 .B bugfix/NO_ISSUES_FOUND.md
 is written. A missing or invalid verdict is never treated as clean.
+.IP
+A bug-fix session that has a bug report but ended with
+.B Failed
+items (for example a misconfigured
+.BR IMPL_AGENT )
+is resumed by the next run: its report is reused and each Failed item is reset
+for one retry (as
+.BR "prd task next\-failed \-\-retry" ),
+with no new bug hunt.
+.B \-\-rehunt
+starts a fresh hunt instead.
 .TP
 .B 8. Session flow
 Unless
@@ -491,6 +537,16 @@ Takes priority over
 If an unfinished bug-fix session exists, it is resumed instead of starting
 a new hunt. Env:
 .BR ONLY_BUG_HUNT=true .
+.TP
+.B \-\-revalidate
+Ignore the validation checkpoint (stage 6) and run the final gate and the
+validation agent again, even if the code is unchanged. Env:
+.BR REVALIDATE=true .
+.TP
+.B \-\-rehunt
+Start a new bug hunt even when the latest bug-fix session has a bug report
+whose fixes Failed (by default that session is resumed). Env:
+.BR REHUNT=true .
 .TP
 .B \-\-dry\-reconcile
 Print every non-terminal item (Planned, Researching, Ready, Implementing) in

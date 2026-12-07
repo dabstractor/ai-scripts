@@ -1,14 +1,47 @@
 """Tests for prd-sv agent targeting and item inference."""
 import importlib.machinery
 import importlib.util
+import os
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parent.parent / "prd-sv"
 loader = importlib.machinery.SourceFileLoader("prd_sv", str(SCRIPT))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 mod = importlib.util.module_from_spec(spec)
 loader.exec_module(mod)
+
+
+class RegistryDiscoveryTests(unittest.TestCase):
+    def test_latest_bugfix_registry_beats_parent_registry_and_directory_mtime(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ):
+            plan = Path(td) / ".plan-files"
+            parent = plan / "002_parent"
+            bugfix = parent / "bugfix" / "001_active"
+            parent_agents = parent / "agents"
+            bugfix_agents = bugfix / "agents"
+            parent_agents.mkdir(parents=True)
+            bugfix_agents.mkdir(parents=True)
+            parent_file = parent_agents / "impl-parent.json"
+            bugfix_file = bugfix_agents / "impl-active.json"
+            parent_file.write_text("{}")
+            bugfix_file.write_text("{}")
+            os.environ["PLAN_DIR"] = str(plan)
+            os.environ.pop("PRD_SV_SESSION_DIR", None)
+            os.utime(parent_file, (100, 100))
+            os.utime(bugfix_file, (300, 300))
+            # A parent directory touched later must not hide the active child.
+            os.utime(bugfix, (200, 200))
+            os.utime(parent, (500, 500))
+            self.assertEqual(mod.registry_dir(), str(bugfix_agents))
+
+    def test_explicit_session_directory_still_wins(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ):
+            chosen = Path(td) / "chosen"
+            os.environ["PRD_SV_SESSION_DIR"] = str(chosen)
+            self.assertEqual(mod.registry_dir(), str(chosen / "agents"))
 
 
 class FindEntryTests(unittest.TestCase):

@@ -64,6 +64,12 @@ stub_preflight() {
 stub_impl() {
     _stub_probe stub_impl && return 0
     local p="" sid=""; while (( $# )); do case $1 in -p) p=$2; shift;; --session-id) sid=$2; shift;; esac; shift; done
+    if [[ -z "$p" && ! -t 0 ]]; then p=$(cat); fi
+    if print -r -- "$p" | grep -q 'The validation report found issues'; then   # the post-validation fixer
+        print -r -- "fixer $sid" >> "$SMOKE_LOG"
+        [[ "$STUB_FIXER_MODE" == killed ]] && { print -r -- "fixer partial edit" >> src/app.txt; return 124; }
+        print -r -- "note" >> src/app.txt; print -r -- '{"result":"success"}'; return 0
+    fi
     local item=$(_stub_item "$p"); mkdir -p src
     print -r -- "impl $item ${p[1,40]}" >> "$SMOKE_LOG"
     if print -r -- "$p" | grep -q 'Confirm now that the work'; then
@@ -82,11 +88,17 @@ stub_impl() {
     esac
     print -r -- '{"result":"success"}'
 }
-stub_val() {   # validation agent (writes the clean verdict the pipeline reads)
+stub_val() {   # validation agent (writes the verdict the pipeline reads; STUB_VAL_MODE=issues -> one issue)
     _stub_probe stub_val && return 0
-    cat > /dev/null
-    print -r -- '{"hasIssues": false, "issueCount": 0}' > validation_result.json
-    print -r -- "# Validation report (stub)" > validation_report.md
+    local text; text=$(cat)
+    print -r -- "$text" | grep -q 'validation_report[.]md' && print -r -- "validate $*" >> "$SMOKE_LOG"
+    if [[ "$STUB_VAL_MODE" == issues ]]; then
+        print -r -- '{"hasIssues": true, "issueCount": 1}' > validation_result.json
+        print -r -- "# Validation report (stub): ISSUE-1 src/app.txt lacks a trailing note" > validation_report.md
+    else
+        print -r -- '{"hasIssues": false, "issueCount": 0}' > validation_result.json
+        print -r -- "# Validation report (stub)" > validation_report.md
+    fi
     print -r -- '{"result":"success"}'
 }
 stub_supervisor() {   # stand-in for the failure supervisor: records every wake-up
@@ -128,7 +140,7 @@ run_pipeline() {   # <mode> → runs the real script in the current project; log
     AGENT=stub_cleanup RESEARCH_AGENT=stub_research BREAKDOWN_AGENT=stub_breakdown IMPL_AGENT=stub_impl VALIDATION_AGENT=stub_val \
     BUG_FINDER_AGENT=stub_val CLASSIFIER_AGENT=stub_val SUPERVISOR_AGENT=stub_supervisor SUPERVISOR_SUMMARY_AGENT=stub_val \
     PREFLIGHT_AGENT=stub_preflight PLAN_DIR="$SESSION" PARALLEL_RESEARCH=true \
-    zsh -f "$repo/run-prd.sh" --skip-bug-finding --no-tmux-panes > "$root/log/$mode.log" 2>&1
+    zsh -f "$repo/run-prd.sh" --skip-bug-finding --no-tmux-panes "${@:2}" > "$root/log/$mode.log" 2>&1
 }
 
 # --- run 1: broken fix + the observed issue-while-check-running failure -------
@@ -192,6 +204,19 @@ git log --oneline | grep -q 'prd smoke' || fail "no commits made"
 ok "both items Complete and committed"
 grep -q 'Fixer will run' "$root/log/broken.log" && fail "the fixer ran after a CLEAN validation verdict"
 ok "a clean validation verdict does not start the fixer"
+[[ "$(jq -r .status $SESSION/validation/checkpoint.json 2>/dev/null)" == clean ]] || fail "no clean validation checkpoint: $(cat $SESSION/validation/checkpoint.json 2>&1)"
+ok "validation is checkpointed (clean) in the session dir"
+
+# --- run 1b: same code, validate again -> the checkpoint is reused ------------
+run_pipeline revalidate-same -v
+rc=$?
+(( rc == 0 )) || { tail -30 "$root/log/revalidate-same.log"; fail "re-validation on unchanged code: exit $rc"; }
+grep -q '^validate' "$SMOKE_LOG" && fail "the validation agent ran again on unchanged code"
+grep -q 'Reusing the validation checkpoint' "$root/log/revalidate-same.log" || fail "no checkpoint-reuse message"
+ok "unchanged code: validation checkpoint reused, validation agent not run"
+run_pipeline revalidate-forced -v --revalidate
+grep -q '^validate' "$SMOKE_LOG" || fail "--revalidate did not run the validation agent"
+ok "--revalidate forces a fresh validation"
 
 # --- run 2: the observed failure — the agent reports "issue" while its own
 # background check is "running" (the check died with its session). The pipeline
@@ -207,6 +232,27 @@ grep -q 'SUPERVISOR WOKEN' "$SMOKE_LOG" && fail "issue-confirm: the supervisor w
 ok "'issue' while a check ran: declared checks ran orchestrator-side, one confirmation, item Complete — no supervisor, no fix round"
 grep -q 'The declared checks pass on the current tree' "$root/log/issue-confirm.log" || fail "issue-confirm: no confirmation message"
 [[ "$(jq -r '[.. | objects | select(.id? == "P1.M1.T1.S1" or .id? == "P1.M1.T1.S2") | .status] | join(" ")' $SESSION/tasks.json)" == "Complete Complete" ]] || fail "issue-confirm: items not Complete"
+
+# --- run 2b: validation finds an issue, the fixer is killed mid-way ----------
+# The re-run must NOT validate again: it reuses the checkpoint and resumes the
+# fixer in its own session (on top of the partial edit); a third run skips both.
+make_project "$root/project-fix"
+STUB_VAL_MODE=issues STUB_FIXER_MODE=killed run_pipeline fixer-killed
+grep -q '^validate' "$SMOKE_LOG" || fail "fixer-killed: validation did not run"
+fix_sid=$(sed -n 's/^fixer //p' "$SMOKE_LOG" | head -1)
+[[ -n "$fix_sid" ]] || { tail -30 "$root/log/fixer-killed.log"; fail "fixer-killed: the fixer did not run"; }
+[[ "$(jq -r .status $SESSION/validation/checkpoint.json)" == fixing ]] || fail "fixer-killed: checkpoint status $(jq -r .status $SESSION/validation/checkpoint.json), expected fixing"
+ok "a killed fixer leaves the validation checkpoint in 'fixing'"
+STUB_VAL_MODE=issues run_pipeline fixer-resume -v
+rc=$?
+(( rc == 0 )) || { tail -30 "$root/log/fixer-resume.log"; fail "fixer-resume: exit $rc"; }
+grep -q '^validate' "$SMOKE_LOG" && fail "fixer-resume: validation ran again after only the fixer failed"
+[[ "$(sed -n 's/^fixer //p' "$SMOKE_LOG" | head -1)" == "$fix_sid" ]] || fail "fixer-resume: fixer did not resume session $fix_sid: $(grep '^fixer' "$SMOKE_LOG")"
+[[ "$(jq -r .status $SESSION/validation/checkpoint.json)" == fixed ]] || fail "fixer-resume: checkpoint status $(jq -r .status $SESSION/validation/checkpoint.json), expected fixed"
+ok "re-run after a failed fixer: no re-validation, the fixer resumes its own session, checkpoint -> fixed"
+STUB_VAL_MODE=issues run_pipeline fixer-done -v
+grep -qE '^(validate|fixer)' "$SMOKE_LOG" && fail "fixer-done: an agent ran again on fixed, unchanged code: $(grep -E '^(validate|fixer)' "$SMOKE_LOG")"
+ok "fixed + unchanged code: neither validation nor fixer runs again"
 
 # --- run 3: blocked agent escalates with evidence (no endless fix rounds) ----
 make_project "$root/project3"

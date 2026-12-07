@@ -325,15 +325,25 @@ def cmd_transcript(a):
 def registry_dir():
     d = os.environ.get("PRD_SV_SESSION_DIR")
     if not d:
-        # Invoked by hand (not from inside run-prd.sh): the newest session dir
-        # under the project's plan dir, exactly as the pipeline itself picks it.
+        # Invoked by hand (not from inside run-prd.sh): find both main and
+        # nested bugfix sessions. During a bug hunt the ACTIVE registry is the
+        # bugfix child's, not its parent's. Directory mtimes cannot decide this:
+        # writing an agent JSON does not touch the session directory itself.
         plan = os.environ.get("PLAN_DIR") or "plan"
-        cands = sorted(glob.glob(os.path.join(plan, "[0-9]*_*")), key=os.path.getmtime)
+        cands = glob.glob(os.path.join(plan, "[0-9]*_*"))
+        cands += glob.glob(os.path.join(plan, "[0-9]*_*", "bugfix", "[0-9]*_*"))
         cands = [c for c in cands if os.path.isdir(c)]
         if not cands:
             die("PRD_SV_SESSION_DIR is not set and no session dir found under %s/ "
                 "(run this from the project root, or export PRD_SV_SESSION_DIR)" % plan)
-        d = cands[-1]
+
+        def registry_activity(session):
+            files = glob.glob(os.path.join(session, "agents", "*.json"))
+            if files:
+                return max(os.path.getmtime(f) for f in files)
+            return os.path.getmtime(session)
+
+        d = max(cands, key=registry_activity)
     return os.path.join(d, "agents")
 
 

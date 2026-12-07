@@ -54,6 +54,15 @@ MODES
                                                                [ONLY_VALIDATE]
       --bug-hunt         run only the bug hunt (+ bug-fix sub-run if bugs are
                          found). Beats --validate.             [ONLY_BUG_HUNT]
+      --revalidate       ignore a saved validation checkpoint and run the
+                         validation agent again. Default: a run on the SAME code
+                         (plan dir excluded) reuses <session>/validation/ and
+                         only re-runs the fixer if it had not finished.
+                                                                 [REVALIDATE]
+      --rehunt           start a fresh bug hunt even when the latest bugfix
+                         session has a bug report whose fixes Failed. Default:
+                         that session is resumed (report reused, Failed items
+                         reset for one retry) - no new hunt.        [REHUNT]
       --dry-reconcile    list unfinished items a run would close, then exit 0.
                          Runs AFTER session resolution/breakdown, so it can
                          create a session or a breakdown first. [DRY_RECONCILE]
@@ -617,6 +626,11 @@ PRD_TMUX_PANES="${PRD_TMUX_PANES:-auto}"
 PRD_TMUX_SPLIT="${PRD_TMUX_SPLIT:-h}"
 ONLY_VALIDATE="${ONLY_VALIDATE:-false}" # Run only the validation step
 ONLY_BUG_HUNT="${ONLY_BUG_HUNT:-false}" # Run only the bug finding step
+# Long agent stages are checkpointed so a later failure (a misconfigured fixer,
+# a crash, Ctrl-C) never forces them to run again: see _prd_val_ckpt_* and the
+# bugfix-session resume. These two flags opt OUT of the reuse.
+REVALIDATE="${REVALIDATE:-false}"       # --revalidate: ignore the validation checkpoint
+REHUNT="${REHUNT:-false}"               # --rehunt: new bug hunt even if the last one's fixes Failed
 SINGLE_SESSION="${SINGLE_SESSION:-false}" # Disable auto-flow between sessions
 TARGET_SESSION="${TARGET_SESSION:-}"       # Manual session selection
 # Accept PRD edits as the new baseline WITHOUT generating a delta session.
@@ -675,6 +689,8 @@ while getopts "s:p:m:t:u:rv-:" opt; do
         dry-reconcile)   DRY_RECONCILE=true ;;
         validate)    ONLY_VALIDATE=true ;;
         bug-hunt)    ONLY_BUG_HUNT=true ;;
+        revalidate)  REVALIDATE=true ;;
+        rehunt)      REHUNT=true ;;
         skip-bug-finding) SKIP_BUG_FINDING=true ;;
         single-session) SINGLE_SESSION=true ;;
         no-auto-flow)   SINGLE_SESSION=true ;;
@@ -9128,8 +9144,16 @@ _run_with_retry_stdin_core() {
             # the agent writes only to chat (and never to BUG_RESULTS_FILE)
             # is still recoverable and detectable. pipestatus[1] = the agent
             # not tee; tee's status is intentionally ignored.
-            "$@" < "$tmp" 2>&1 | tee "$CAPTURE_STDOUT"
-            exit_status=$pipestatus[1]
+            # CAPTURE_STDOUT_APPEND=1 keeps earlier attempts / earlier calls
+            # (validation keeps one log per run across retries and nudges).
+            # Read pipestatus inside each branch: after `fi` it is the if's own.
+            if [[ -n "$CAPTURE_STDOUT_APPEND" ]]; then
+                "$@" < "$tmp" 2>&1 | tee -a "$CAPTURE_STDOUT"
+                exit_status=$pipestatus[1]
+            else
+                "$@" < "$tmp" 2>&1 | tee "$CAPTURE_STDOUT"
+                exit_status=$pipestatus[1]
+            fi
         elif [[ -n "$PRD_PANE_LOG" ]]; then
             # tmux-pane log mode: the pane's viewer is the display — send the
             # combined stream to the log it follows instead of stdout.
@@ -9210,6 +9234,110 @@ _run_agent_stdin_core() {
     rm -f "$tmp"
     [[ -n "$GUARD_OUTCOME" && $_s -eq 0 ]] && _s=1
     return $_s
+}
+
+# --- Validation checkpoint ----------------------------------------------------
+# Validation is one of the longest agent runs (40+ min is normal). Its findings
+# used to live only in ./validation_report.md, from a --no-session agent whose
+# pane log was deleted on exit: when the report was missing, or anything after
+# it failed (a misconfigured fixer, a crash, Ctrl-C), the next run had nothing
+# to reuse and paid for the whole validation again. Now:
+#   * validation runs under a named session (resumable, nudgeable) and its
+#     stdout is kept in <session>/validation/*.log (gitignored);
+#   * the moment it finishes, its artifacts are saved to <session>/validation/
+#     with checkpoint.json = {status, fingerprint};
+#   * a later run whose CODE fingerprint matches reuses the checkpoint and skips
+#     the final gate + validation agent: status "validated" re-runs only the
+#     fixer, "clean"/"fixed" skip straight to the bug hunt. --revalidate opts out.
+# The fingerprint is a git tree of the working tree (tracked + untracked, honoring
+# .gitignore) with the plan dir and the validation artifacts dropped, so pipeline
+# bookkeeping commits (prd_snapshot refresh, tasks.json) do not invalidate it,
+# while any code edit does. Empty output (not a git repo) = never reused.
+_prd_code_fingerprint() {
+    git rev-parse --is-inside-work-tree &>/dev/null || return 1
+    local idx real out rel top
+    idx=$(mktemp -t prd-fp.XXXXXX) || return 1
+    real=$(git rev-parse --git-path index 2>/dev/null)
+    # Seed from the real index so unchanged files are not re-hashed (stat cache).
+    if [[ -n "$real" && -s "$real" ]]; then command cp -f -- "$real" "$idx"; else command rm -f -- "$idx"; fi
+    local -a drop=(validate.sh validation_report.md validation_result.json)
+    for rel in "$PLAN_DIR" "$SESSION_DIR"; do
+        [[ -n "$rel" ]] || continue
+        rel=$(realpath -m --relative-to=. -- "$rel" 2>/dev/null) || continue
+        top=${rel%%/*}
+        [[ -n "$top" && "$top" != . && "$top" != .. ]] && drop+=("$top")
+    done
+    out=$(
+        export GIT_INDEX_FILE="$idx"
+        [[ -s "$idx" ]] || git read-tree HEAD &>/dev/null || git read-tree --empty &>/dev/null
+        git add -A -- . &>/dev/null
+        git rm -r -q --cached --ignore-unmatch -- "${(u)drop[@]}" &>/dev/null
+        git write-tree 2>/dev/null
+    )
+    command rm -f -- "$idx" "$idx.lock"
+    [[ -n "$out" ]] || return 1
+    print -r -- "$out"
+}
+
+_prd_val_ckpt_dir() { print -r -- "${SESSION_DIR:-.prd}/validation" }
+
+# _prd_val_ckpt_save <status> <fingerprint> [note]
+#   status: validated (report has issues / no verdict; fixer still owed)
+#           fixing    (the fixer started and has not finished: its partial
+#                      edits change the code, so this status is reused
+#                      WITHOUT a fingerprint match - the edits are its own)
+#           clean     (explicit hasIssues=false, issueCount=0)
+#           fixed     (fixer finished and the post-fix gate passed)
+# The fingerprint stored for validated/fixing is the VALIDATED tree's, which
+# also names the fixer session - a resumed fixer keeps its context.
+# Copies whichever validation artifacts are in the cwd, then writes
+# checkpoint.json atomically. Never fails the run.
+_prd_val_ckpt_save() {
+    local st=$1 fp=$2 note=${3:-} d f sid
+    [[ -n "$SESSION_DIR" && -d "$SESSION_DIR" ]] || return 1
+    d=$(_prd_val_ckpt_dir)
+    mkdir -p -- "$d" 2>/dev/null || return 1
+    [[ -f "$d/.gitignore" ]] || print -r -- '*.log' > "$d/.gitignore"
+    for f in validate.sh validation_report.md validation_result.json; do
+        [[ -f "./$f" ]] && command cp -f -- "./$f" "$d/$f"
+    done
+    sid=${VALIDATION_SESSION_ID:-$(jq -r '.validation_session // ""' "$d/checkpoint.json" 2>/dev/null)}
+    jq -n --arg s "$st" --arg fp "$fp" --arg n "$note" --arg sid "$sid" \
+        --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        '{status:$s, fingerprint:$fp, saved_at:$t, validation_session:$sid, note:$n}' \
+        > "$d/checkpoint.json.tmp" 2>/dev/null \
+        && command mv -f -- "$d/checkpoint.json.tmp" "$d/checkpoint.json"
+}
+
+# _prd_val_ckpt_status <fingerprint>: print the checkpoint's status and return 0
+# when it was saved for exactly this code (or is "fixing") and is usable;
+# return 1 otherwise.
+_prd_val_ckpt_status() {
+    local fp=$1 d ck st
+    [[ -n "$SESSION_DIR" ]] || return 1
+    d=$(_prd_val_ckpt_dir)
+    [[ -f "$d/checkpoint.json" ]] || return 1
+    ck=$(jq -r '.fingerprint // ""' "$d/checkpoint.json" 2>/dev/null)
+    st=$(jq -r '.status // ""' "$d/checkpoint.json" 2>/dev/null)
+    if [[ "$st" != fixing ]]; then
+        [[ -n "$fp" && -n "$ck" && "$ck" == "$fp" ]] || return 1
+    fi
+    case "$st" in
+        clean|fixed) ;;
+        validated|fixing) [[ -f "$d/validation_report.md" ]] || return 1 ;;
+        *) return 1 ;;
+    esac
+    print -r -- "$st"
+}
+
+# Put the checkpoint's artifacts back in the cwd (the fixer and cleanup read them there).
+_prd_val_ckpt_restore() {
+    local d f
+    d=$(_prd_val_ckpt_dir)
+    for f in validate.sh validation_report.md validation_result.json; do
+        [[ -f "$d/$f" ]] && command cp -f -- "$d/$f" "./$f"
+    done
+    return 0
 }
 
 # Render the bug-hunt JSON contract (bug_hunt_result.json, TestResultsSchema:
@@ -10686,17 +10814,77 @@ if [[ "$ONLY_BUG_HUNT" != "true" ]]; then
 # the per-item gate (stage "final", or CHECK_DEFER) runs now against the
 # integrated revision. A required check that fails or never ran blocks the
 # release (exit 1) — validation must not run on top of a known-broken tree.
-prd_checks_final_gate_or_halt pre-validation commit
-print -P "\n%F{magenta}[VALIDATION]%f Starting final validation..."
-PRD_PANE_LABEL="validation" PRD_PANE_JSON=1 PI_AGENT_TIMEOUT=$VALIDATION_TIMEOUT run_with_retry_stdin "$VALIDATION_PROMPT" $VALIDATION_AGENT --no-session
-validation_rc=$?
-if [[ $validation_rc -ne 0 ]]; then
-    print -P "%F{red}[ERROR]%f Validation did not finish (exit $validation_rc). Aborting before cleanup/commit/bug-hunt."
-    exit $validation_rc
+# Checkpoint first (see _prd_val_ckpt_save): unchanged code since a saved
+# validation means the gate passed and the agent already reported on exactly
+# this tree - reuse it instead of paying for both again.
+VAL_CKPT_STATUS=""
+VAL_FP=$(_prd_code_fingerprint 2>/dev/null)
+if [[ "$REVALIDATE" != "true" ]] && VAL_CKPT_STATUS=$(_prd_val_ckpt_status "$VAL_FP"); then
+    print -P "\n%F{magenta}[VALIDATION]%f %F{green}Reusing the validation checkpoint%f (status: $VAL_CKPT_STATUS, saved $(jq -r '.saved_at // "?"' "$(_prd_val_ckpt_dir)/checkpoint.json" 2>/dev/null); code unchanged since)"
+    print -P "%F{magenta}[VALIDATION]%f   $(_prd_val_ckpt_dir)"
+    print -P "%F{magenta}[VALIDATION]%f Final gate and validation agent skipped. Force a fresh validation with --revalidate."
+    _val_ck_fp=$(jq -r '.fingerprint // ""' "$(_prd_val_ckpt_dir)/checkpoint.json" 2>/dev/null)
+    if [[ "$VAL_CKPT_STATUS" == fixing && "$_val_ck_fp" != "$VAL_FP" ]]; then
+        print -P "%F{yellow}[VALIDATION]%f The code changed since validation - the interrupted fixer's partial work. The fixer resumes on top of it."
+    fi
+    # validated/fixing: the fixer is still owed and resumes its own session,
+    # named after the VALIDATED tree.
+    if [[ "$VAL_CKPT_STATUS" == (validated|fixing) ]]; then
+        [[ -n "$_val_ck_fp" ]] && VAL_FP=$_val_ck_fp
+        _prd_val_ckpt_restore
+    fi
+else
+    VAL_CKPT_STATUS=""
+    prd_checks_final_gate_or_halt pre-validation commit
+    # The gate may format/commit: fingerprint the tree validation actually sees.
+    VAL_FP=$(_prd_code_fingerprint 2>/dev/null)
+    VALIDATION_SESSION_ID="prd-validate-${SESSION_DIR:t}-${${VAL_FP:-nofp}[1,12]}"
+    mkdir -p -- "$(_prd_val_ckpt_dir)" 2>/dev/null
+    [[ -f "$(_prd_val_ckpt_dir)/.gitignore" ]] || print -r -- '*.log' > "$(_prd_val_ckpt_dir)/.gitignore"
+    VAL_AGENT_LOG="$(_prd_val_ckpt_dir)/validation-agent-$(date +%Y%m%d-%H%M%S).log"
+    print -P "\n%F{magenta}[VALIDATION]%f Starting final validation (session %F{yellow}$VALIDATION_SESSION_ID%f, log $VAL_AGENT_LOG)..."
+    # Named session + kept stdout: the agent's work survives whatever happens
+    # next, and a missing report can be asked for from the SAME session below.
+    validation_rc=0
+    CAPTURE_STDOUT_APPEND=1 CAPTURE_STDOUT="$VAL_AGENT_LOG" PRD_PANE_LABEL="validation" PRD_PANE_SESSION="$VALIDATION_SESSION_ID" PI_AGENT_TIMEOUT=$VALIDATION_TIMEOUT run_with_retry_stdin "$VALIDATION_PROMPT" $VALIDATION_AGENT --session-id "$VALIDATION_SESSION_ID" || validation_rc=$?
+    # No report = the findings exist only in the agent's context. Ask that same
+    # session to write them (bounded; same lesson as the bug-hunt nudge loop).
+    val_nudge=0
+    while [[ ! -f "validation_report.md" && $validation_rc -ne 130 && "$SHUTDOWN_REQUESTED" != "true" && $val_nudge -lt ${VALIDATION_NUDGE_MAX:-3} ]]; do
+        (( val_nudge++ ))
+        print -P "%F{yellow}[VALIDATION]%f No ./validation_report.md was written. Asking the same session to write it (attempt $val_nudge/${VALIDATION_NUDGE_MAX:-3})..."
+        VAL_NUDGE_PROMPT="You finished validating but did NOT write ./validation_report.md (and ./validation_result.json), so the pipeline cannot read your findings. Do NOT re-run the validation. From what you already found in this session, write NOW, in the current directory:
+1. ./validation_report.md - every issue you found (or an explicit statement that there are none), with evidence.
+2. ./validation_result.json - {\"hasIssues\": <true|false>, \"issueCount\": <exact number of issues in the report>}.
+Write both files, then stop."
+        CAPTURE_STDOUT_APPEND=1 CAPTURE_STDOUT="$VAL_AGENT_LOG" PRD_PANE_LABEL="validation (nudge $val_nudge)" PRD_PANE_SESSION="$VALIDATION_SESSION_ID" PI_AGENT_TIMEOUT=${VALIDATION_NUDGE_TIMEOUT:-1800} run_with_retry_stdin "$VAL_NUDGE_PROMPT" $VALIDATION_AGENT --session-id "$VALIDATION_SESSION_ID" || true
+    done
+    if [[ -f "validation_report.md" ]]; then
+        # Checkpoint IMMEDIATELY - before the fixer, cleanup or bug hunt can fail.
+        VAL_CKPT_STATUS=validated
+        if [[ "$(jq -r '.hasIssues | if . == null then "missing" else tostring end' validation_result.json 2>/dev/null)" == "false" \
+              && "$(jq -r '.issueCount // -1' validation_result.json 2>/dev/null)" == "0" ]]; then
+            VAL_CKPT_STATUS=clean
+        fi
+        _prd_val_ckpt_save "$VAL_CKPT_STATUS" "$VAL_FP" "validation exit $validation_rc" \
+            && print -P "%F{cyan}[VALIDATION]%f Checkpoint saved ($VAL_CKPT_STATUS): $(_prd_val_ckpt_dir) - a re-run on this code will not validate again."
+    fi
+    if [[ $validation_rc -ne 0 ]]; then
+        print -P "%F{red}[ERROR]%f Validation did not finish (exit $validation_rc). Aborting before cleanup/commit/bug-hunt."
+        [[ -f "validation_report.md" ]] && print -P "%F{cyan}[VALIDATION]%f Its report is checkpointed; the next run reuses it."
+        print -P "%F{cyan}[VALIDATION]%f Re-running resumes session $VALIDATION_SESSION_ID while the code is unchanged. Output: $VAL_AGENT_LOG"
+        exit $validation_rc
+    fi
+    if [[ ! -f "validation_report.md" ]]; then
+        print -P "%F{red}[ERROR]%f Validation finished but wrote no ./validation_report.md, even after ${VALIDATION_NUDGE_MAX:-3} request(s). Not continuing as if it were clean."
+        print -P "%F{cyan}[VALIDATION]%f Its output is kept: $VAL_AGENT_LOG"
+        print -P "%F{cyan}[VALIDATION]%f Re-running resumes session $VALIDATION_SESSION_ID while the code is unchanged."
+        exit 1
+    fi
 fi
 print -P "\n%F{magenta}[VALIDATION]%f Validation complete. Check validation_report.md."
 
-if [[ -f "validation_report.md" ]]; then
+if [[ -f "validation_report.md" && "$VAL_CKPT_STATUS" != "fixed" ]]; then
     print -P "\n%F{magenta}[ANALYSIS]%f Analyzing validation report..."
 
     REPORT_CONTENT=$(cat validation_report.md)
@@ -10759,8 +10947,16 @@ $PRD_PROTECTED_PROMPT_TXT
         # Give the fixer its own generous watchdog budget (FIX_TIMEOUT, default
         # 4h) — same override pattern validation uses. The default PI_AGENT_TIMEOUT
         # (1h) is far too short for a phase that re-runs full test suites.
+        # Named session (one per validated tree) + kept log: a fixer that dies
+        # mid-way is resumed with its context by the next run, which reuses the
+        # validation checkpoint instead of validating again.
+        FIX_SESSION_ID="prd-fix-${SESSION_DIR:t}-${${VAL_FP:-nofp}[1,12]}"
+        FIX_AGENT_LOG="$(_prd_val_ckpt_dir)/fixer-agent-$(date +%Y%m%d-%H%M%S).log"
+        mkdir -p -- "$(_prd_val_ckpt_dir)" 2>/dev/null
+        print -P "%F{red}[FIX]%f Fixer session %F{yellow}$FIX_SESSION_ID%f, log $FIX_AGENT_LOG"
+        _prd_val_ckpt_save fixing "$VAL_FP" "fixer session $FIX_SESSION_ID started"
         fix_rc=0
-        PRD_PANE_LABEL="fixer" PRD_PANE_JSON=1 PI_AGENT_TIMEOUT=$FIX_TIMEOUT run_with_retry_stdin "$FIX_PROMPT" $IMPL_AGENT --no-session || fix_rc=$?
+        CAPTURE_STDOUT_APPEND=1 CAPTURE_STDOUT="$FIX_AGENT_LOG" PRD_PANE_LABEL="fixer" PRD_PANE_SESSION="$FIX_SESSION_ID" PI_AGENT_TIMEOUT=$FIX_TIMEOUT run_with_retry_stdin "$FIX_PROMPT" $IMPL_AGENT --session-id "$FIX_SESSION_ID" || fix_rc=$?
         if (( fix_rc == 0 )); then
             print -P "%F{green}[FIX]%f Fixes applied."
             # The fixer changed code after the gate ran: the deferred checks must
@@ -10773,12 +10969,18 @@ $PRD_PROTECTED_PROMPT_TXT
                 (( _pf_rc == 130 )) && exit 130
                 exit 1
             fi
+            # Fixed and gated: a re-run on this tree skips validation AND fixer.
+            _prd_val_ckpt_save fixed "$(_prd_code_fingerprint 2>/dev/null)" "fixer session $FIX_SESSION_ID" \
+                && print -P "%F{cyan}[FIX]%f Checkpoint updated (fixed): a re-run on this code goes straight to the bug hunt."
         elif (( fix_rc == 124 )); then
             print -P "%F{red}[FIX]%f Fixer agent exceeded the watchdog budget (exit 124). Fixes are INCOMPLETE — the validation report is preserved (see [CLEANUP]); re-run or finish the fixes manually."
             FIX_INCOMPLETE=1
         else
             print -P "%F{red}[FIX]%f Fixer agent failed (exit $fix_rc). Fixes are INCOMPLETE — the validation report is preserved (see [CLEANUP]); finish the fixes manually."
             FIX_INCOMPLETE=1
+        fi
+        if [[ "${FIX_INCOMPLETE:-0}" == "1" && -f "$(_prd_val_ckpt_dir)/checkpoint.json" ]]; then
+            print -P "%F{cyan}[FIX]%f The validation checkpoint is kept: fix the agent config and re-run - only the fixer runs again (session $FIX_SESSION_ID), not validation."
         fi
     fi
 fi
@@ -10806,7 +11008,9 @@ if [[ "${FIX_INCOMPLETE:-0}" == "1" ]]; then
     fi
 else
     print -P "%F{blue}[CLEANUP]%f Removing validation artifacts from working tree (preserved in session dir)..."
-    # Ask agent to delete the files (in case they were created elsewhere)
+    # Ask agent to delete the files (in case they were created elsewhere).
+    # Nothing in the cwd (a reused clean/fixed checkpoint) = nothing to ask.
+    [[ -f ./validate.sh || -f ./validation_report.md || -f ./validation_result.json ]] && \
     run_with_retry $AGENT --no-session -p "Delete the validation artifacts: remove ./validate.sh, ./validation_report.md, and ./validation_result.json from the current directory. These are temporary files that should not be committed." < /dev/null
     # Manual deletion as backup (in case agent didn't delete them)
     rm -f "./validate.sh" "./validation_report.md" "./validation_result.json" 2>/dev/null
@@ -10861,12 +11065,43 @@ if [[ "$SKIP_BUG_FINDING" == "false" ]]; then
         return 0
     }
 
+    # True (0) when a "complete" session still owes fixes: it HAS a bug report
+    # and at least one item Failed. Such a session used to be treated as done,
+    # so the next run started a NEW bug hunt - paying for the whole (long)
+    # discovery again just because the bug-fix sub-run failed (e.g. a
+    # misconfigured IMPL_AGENT). Its report is still valid: resume it instead.
+    bugfix_session_owes_fixes() {
+        local sdir=$1 n
+        [[ -f "$sdir/$BUG_RESULTS_FILE" || -f "$sdir/TEST_RESULTS.md" || -f "$sdir/bug_hunt_result.json" ]] || return 1
+        n=$(jq '[.. | objects | select(.status? == "Failed")] | length' "$sdir/tasks.json" 2>/dev/null)
+        [[ "${n:-0}" -gt 0 ]]
+    }
+
+    # Reset every Failed item of a bugfix session to Planned (one retry each),
+    # via the same handler as `prd task next-failed --retry`, so an open
+    # escalation is handed back too. Prints how many were reset.
+    bugfix_session_retry_failed() {
+        local sdir=$1 i=0 out
+        while (( i < 500 )); do
+            out=$(TASKS_FILE="$sdir/tasks.json" _prd_task_next_failed next-failed --retry 2>&1)
+            [[ "$out" == *"Reset "*" from Failed to Planned"* ]] || break
+            (( i++ ))
+        done
+        print -r -- $i
+    }
+
     CURRENT_BUGFIX_SESSION=$(get_latest_bugfix_session)
 
     # Determine if we need a new session or should resume existing
     if [[ -n "$CURRENT_BUGFIX_SESSION" ]]; then
-        if is_bugfix_session_complete "$CURRENT_BUGFIX_SESSION"; then
-            # Previous session complete (or only has failures) - start fresh
+        if is_bugfix_session_complete "$CURRENT_BUGFIX_SESSION" \
+           && [[ "$REHUNT" != "true" ]] && bugfix_session_owes_fixes "$CURRENT_BUGFIX_SESSION"; then
+            # Bug report exists, fixes Failed: reuse the report, retry the fixes.
+            _bf_reset=$(bugfix_session_retry_failed "$CURRENT_BUGFIX_SESSION")
+            print -P "%F{yellow}[BUG HUNT]%f Resuming bug hunt session $(basename "$CURRENT_BUGFIX_SESSION"): its bug report is kept and its ${_bf_reset} Failed fix item(s) were reset for one retry - no new bug hunt."
+            print -P "%F{yellow}[BUG HUNT]%f Start a fresh hunt instead with --rehunt."
+        elif is_bugfix_session_complete "$CURRENT_BUGFIX_SESSION"; then
+            # Previous session complete (or failed without a report, or --rehunt) - start fresh
             BUGFIX_NUM=$(( $(basename "$CURRENT_BUGFIX_SESSION" | cut -d_ -f1 | sed 's/^0*//') + 1 ))
             CURRENT_BUGFIX_SESSION=""
         else

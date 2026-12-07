@@ -3,8 +3,21 @@
 typeset -gA _PRD_AGENT_SPECS _PRD_PROFILE_WRAPPERS _PRD_PROFILE_ENV
 
 _prd_configure_agent() {
-    local role=$1 spec=${(P)1} wrapper profile word key
+    local role=$1 spec=${(P)1} wrapper profile word key src
     local -a words settings
+    # A child run-prd.sh (bugfix breakdown, delta re-exec, ...) inherits the
+    # role variable as the PARENT's profile name, but not the profile function.
+    # Recover the original spec, exported alongside it as _PRD_SPEC_<ROLE>.
+    if [[ "$spec" == prd_agent_profile_* ]] && ! (( $+functions[$spec] )); then
+        src="_PRD_SPEC_${(U)spec#prd_agent_profile_}"
+        if [[ -n "${(P)src}" ]]; then
+            spec=${(P)src}
+            typeset -g "$role=$spec"
+        else
+            print -ru2 -- "[ERROR] Invalid $role: '$spec' is an internal agent profile of a parent run and its original setting was not passed on. Set $role explicitly."
+            return 1
+        fi
+    fi
     # Keep the existing behavior for plain wrapper names (including optional roles).
     [[ -z "$spec" || "$spec" =~ '^[[:alnum:]_./+-]+$' ]] && return 0
     words=("${(@z)spec}")
@@ -28,6 +41,7 @@ _prd_configure_agent() {
             done
             functions[$profile]='_prd_run_profile "$0" "$@"'
             typeset -g "$role=$profile"
+            typeset -gx "_PRD_SPEC_${role}=$spec"
             return 0
         fi
     fi
