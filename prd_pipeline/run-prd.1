@@ -1946,18 +1946,23 @@ Prompt temp files; stale ones are removed at startup.
 .TP
 .B First Ctrl+C
 Graceful: the current item finishes (or is rolled back to a resumable
-state), background research is stopped, and the run exits 0.
+state), background research is stopped, and any in-flight commit is drained.
 .TP
 .B Second Ctrl+C
-Kills the current agent and background research immediately and exits; an
-in-flight background commit is left orphaned to land on its own. The shell
-SIGKILLs itself (a plain
+Kills the current agent and background research immediately and exits.
+The shell SIGKILLs itself (a plain
 .B exit
-cannot interrupt a shutdown that is already waiting on that commit), so a
+cannot interrupt a shutdown that is already waiting on a commit), so a
 parent shell sees 137 rather than 130.
 .PP
-Either way, re-running the same command resumes. Items marked Complete on
-disk but never committed are committed on the next run.
+Closing the tmux pane, terminating the pipeline, or forcing it to exit
+cancels any still-running background commit. The commit watchdog uses Linux
+pidfds (Python 3.9+). Commits already written are not undone.
+.PP
+On restart, if an item is marked Complete on disk but not in HEAD, the
+pipeline stops without committing. Review the staged and unstaged changes,
+then commit the verified item work and status together or reset the item to
+Planned before rerunning.
 .
 .SH EXIT STATUS
 .TP

@@ -2715,15 +2715,13 @@ COMMIT_FIX_TIMEOUT="${COMMIT_FIX_TIMEOUT:-3600}"
 # later `git add -A` being swept into an earlier commit. COMMIT_BG_PID is the
 # background subshell running the retry loop; COMMIT_BG_LOG captures its output.
 # await_inflight_commit serializes successive commits (never two stagecoaches
-# racing on the repo) and also runs from the EXIT trap so a commit in flight at
-# exit is never lost.
+# racing on the repo) and drains the worker on normal exit.
 COMMIT_BG_PID=""
 COMMIT_BG_LOG=""
 # Result of the last await_inflight_commit, for the commit-before-dispatch
 # guard (_item_baseline_capture): none (nothing was in flight) | landed (HEAD
 # advanced) | skipped (process ended, nothing staged) | failed (process ended,
-# its work STILL STAGED - the next dispatch is on a dirty tree) | running (the
-# wait budget ran out while it was still alive).
+# its work STILL STAGED). A timeout stops the run rather than dispatching.
 COMMIT_BG_OUTCOME="none"
 # Hook-failure routing state, set inside the background commit subshell by
 # run_commit_with_retry and read by supervise_commit_failure when the budget
@@ -3001,6 +2999,24 @@ compute_prd_protection
 # Run the staged PRD check
 check_staged_prd_changes
 
+_stop_for_uncommitted_completion() {
+    print -P "%F{yellow}[RECOVERY]%f Complete on disk but not in HEAD: $1. Stopping without committing."
+    print -r -- 'Review git status, git diff, and git diff --cached. Commit only the verified item work and its task status, or reset the item to Planned to retry, then rerun.'
+    exit 1
+}
+
+_check_uncommitted_completions() {
+    local tasks_file=${1:-$TASKS_FILE} head_json pending
+    head_json=$(git show "HEAD:$tasks_file" 2>/dev/null) || head_json='null'
+    pending=$(jq -r --argjson head "$head_json" '
+        def done: .status == "Complete" or .status == "Completed";
+        ($head | [.. | objects | select(.id? and done) | .id]) as $committed
+        | [.. | objects | select(.id? and done) | .id
+           | select(. as $id | $committed | index($id) | not)] | unique | join(", ")
+    ' "$tasks_file") || return 1
+    [[ -z "$pending" ]] || _stop_for_uncommitted_completion "$pending"
+}
+
 # --- Session State Resolution ---
 # Must happen before bug hunt auto-detect so paths are correct
 
@@ -3087,6 +3103,11 @@ elif [[ -f "$PRD_FILE" ]]; then
         print -P "%F{cyan}[SESSION]%f Manually selected session: $(basename "$CURRENT_SESSION_DIR")"
     else
         determine_session_state
+    fi
+    # Check before snapshot refresh or re-breakdown can consume the old index.
+    if [[ "$DRY_RECONCILE" != true && -f "$CURRENT_SESSION_DIR/tasks.json" ]] &&
+        jq empty "$CURRENT_SESSION_DIR/tasks.json" 2>/dev/null; then
+        _check_uncommitted_completions "$CURRENT_SESSION_DIR/tasks.json" || exit 1
     fi
     if [[ -n "${PRD_FORMAT_REFRESH:-}" && -n "$CURRENT_SESSION_DIR" ]]; then
         # Realign the baseline to the reformatted PRD (pathspec-scoped: never
@@ -3538,10 +3559,8 @@ handle_sigint() {
         # commit for up to COMMIT_AWAIT_MAX — zsh's `exit` is a silent no-op:
         # zexit() bails on its already-exiting guard, this handler aborts at
         # `exit`, and control falls straight back into the trap's poll loop, so
-        # every further Ctrl+C just reprinted the line above (observed
-        # 2026-12-05, zsh 5.9.2: ~30 presses, the pane had to be killed). Only a
-        # signal gets out of there. The in-flight commit is left orphaned, as
-        # _exit_await_commit has always specified for a forced shutdown.
+        # every further Ctrl+C just reprinted the line above. Only a signal
+        # gets out of there. The commit watchdog notices even this SIGKILL.
         kill -9 $$
     else
         print -P "\n%F{yellow}[SHUTDOWN]%f Graceful shutdown requested. Will exit after current item completes."
@@ -6639,11 +6658,10 @@ _item_baseline_capture() {
     # previous item's work as pre-existing dirt. Then make sure every status
     # the previous item wrote has reached HEAD.
     await_inflight_commit
+    _check_uncommitted_completions || exit 1
     _persist_uncommitted_statuses
     if [[ "$COMMIT_BG_OUTCOME" == "failed" ]]; then
         print -P "%F{red}[GIT]%f WARNING: dispatching onto a dirty tree - the previous item's commit could not be landed and its work is still staged (it rides the next commit; a clean-tree check may object to it)."
-    elif [[ "$COMMIT_BG_OUTCOME" == "running" ]]; then
-        print -P "%F{red}[GIT]%f WARNING: the previous item's commit is STILL running after the wait budget (a fix agent may be editing the tree). Dispatching anyway."
     fi
     local f
     local -a reply
@@ -6654,15 +6672,9 @@ _item_baseline_capture() {
     return 0
 }
 
-# A finished item's status must reach HEAD with the item's OWN commit. The
-# orchestrator rebuilds tasks.json from HEAD between attempts
-# (restore_tasks_json), so a Complete (or Failed) that only the working tree
-# knows is silently undone by the next checkout or by a restart - finished work
-# reopened (a session needed a manual repair commit for P3.M3.T1). smart_commit
-# stages tasks.json with `git add -A`, so the status rides the item's commit
-# whenever that commit lands; this is the belt for when it did not (pipeline
-# killed with the commit in flight, hook rejection, stagecoach gave up): persist
-# the status on its own before anything can revert it.
+# Preserve Failed markers before restore_tasks_json rebuilds from HEAD. Never
+# commit a stranded Complete marker on its own: the corresponding work needs
+# review as well (_check_uncommitted_completions checks before this runs).
 _persist_uncommitted_statuses() {
     git rev-parse --git-dir &>/dev/null || return 0
     [[ -f "$TASKS_FILE" ]] && jq empty "$TASKS_FILE" 2>/dev/null || return 0
@@ -6671,7 +6683,7 @@ _persist_uncommitted_statuses() {
     print -r -- "$head_json" | jq empty 2>/dev/null || return 0
     list=$(jq -r --argjson head "$head_json" '
         ($head | [.. | objects | select(.id?)] | map({key: .id, value: .status}) | from_entries) as $h
-        | [.. | objects | select(.id? and (.status? == "Complete" or .status? == "Failed"))
+        | [.. | objects | select(.id? and .status? == "Failed")
            | select($h[.id] != .status) | .id] | unique | .[]' "$TASKS_FILE" 2>/dev/null) || return 0
     [[ -n "$list" ]] || return 0
     local -a pending=("${(@f)list}")
@@ -8232,20 +8244,10 @@ _execute_item_attempt() {
     # Check current status from tsk
     local current_status=$(get_item_status "$id")
 
-    # Skip if already completed
+    # Skip only if the completion is recorded in Git. A local status alone
+    # isn't authorization to commit every dirty path after an interruption.
     if [[ "$current_status" == "Completed" || "$current_status" == "Complete" ]]; then
-        # Resume safety: a force-interrupted prior run can leave this item
-        # "Complete" in the WORKING TREE but never committed — stranding its
-        # plan/ work dir and the status change as untracked/unstaged. A blind
-        # skip here would orphan them forever (the cleanup agent is forbidden
-        # from touching plan/, and no later smart_commit would reach this item).
-        # If HEAD doesn't also record the item as Complete, persist the stranded
-        # work now — smart_commit stages everything via `git add -A`, so the
-        # plan/ dir + tasks.json land in git alongside any other leftover work.
-        if ! _item_status_in_head "$id" Complete Completed; then
-            print -P "%F{yellow}[RECOVERY]%f $id is Complete on disk but not in HEAD (interrupted prior run). Persisting stranded plan/ work..."
-            smart_commit
-        fi
+        _item_status_in_head "$id" Complete Completed || _stop_for_uncommitted_completion "$id"
         print -P "\n%F{green}[SKIP]%f $id is already %F{green}Completed%f. Skipping..."
         return 0
     fi
@@ -9797,7 +9799,10 @@ run_commit_with_retry() {
             [[ -n "$alog" ]] && rm -f "$alog"
             return 0
         fi
-        [[ "$SHUTDOWN_REQUESTED" == "true" ]] && { [[ -n "$alog" ]] && rm -f "$alog"; return 130; }
+        if [[ "$SHUTDOWN_REQUESTED" == "true" || $rc == (129|130|137|143) ]]; then
+            [[ -n "$alog" ]] && rm -f "$alog"
+            return 130
+        fi
 
         # HOOK REJECTION — deterministic, never transient. The repo's quality
         # gate refused the staged work; blind retries hit the identical
@@ -9904,9 +9909,11 @@ await_inflight_commit() {
                 print -P "%F{yellow}[GIT]%f The commit was rejected by a git hook and its fix round is running in the background (bounded: $COMMIT_HOOK_FIX_MAX round(s) x ${COMMIT_FIX_TIMEOUT}s). Holding until it lands or gives up."
             fi
             if (( ++_aw > _budget )); then
-                print -P "%F{red}[GIT]%f Background commit (PID $COMMIT_BG_PID) still alive after ${_aw}s; proceeding anyway. Log tail:"
+                print -P "%F{red}[GIT]%f Background commit (PID $COMMIT_BG_PID) still alive after ${_aw}s; stopping rather than racing it. Log tail:"
                 [[ -f "$COMMIT_BG_LOG" ]] && tail -n 20 "$COMMIT_BG_LOG" 2>/dev/null
-                break
+                FORCE_SHUTDOWN=true
+                [[ "$_PRD_EXIT_WAITING" == true ]] && return 1
+                exit 1
             fi
             sleep 1
         done
@@ -9918,9 +9925,7 @@ await_inflight_commit() {
     # is STILL STAGED and the next dispatch lands on a dirty tree.
     local _head
     _head=$(git rev-parse HEAD 2>/dev/null)
-    if kill -0 "$COMMIT_BG_PID" 2>/dev/null; then
-        COMMIT_BG_OUTCOME="running"   # timed out while still running; already reported above
-    elif [[ -n "$COMMIT_BG_BASE" && "$_head" != "$COMMIT_BG_BASE" ]]; then
+    if [[ -n "$COMMIT_BG_BASE" && "$_head" != "$COMMIT_BG_BASE" ]]; then
         COMMIT_BG_OUTCOME="landed"
         print -P "%F{green}[GIT]%f Background commit completed (PID $COMMIT_BG_PID)."
     elif git diff --staged --quiet 2>/dev/null; then
@@ -9947,30 +9952,61 @@ await_inflight_commit() {
 # await_inflight_commit for serialization.
 launch_commit_async() {
     await_inflight_commit   # never two stagecoaches at once
-    COMMIT_BG_LOG=$(mktemp -t prd-commit.XXXXXX.log 2>/dev/null)
+    # The supervisor may persist an escalation from inside the commit worker.
+    # Do it inline so no second worker can outlive the guarded one.
+    if [[ "${_COMMIT_SUP_ACTIVE:-0}" == 1 ]]; then
+        run_commit_with_retry
+        return $?
+    fi
+    COMMIT_BG_LOG=$(mktemp -t prd-commit.XXXXXX.log 2>/dev/null) || return 1
     COMMIT_BG_BASE=$(git rev-parse HEAD 2>/dev/null)   # success evidence for await_inflight_commit
-    ( run_commit_with_retry ) >"$COMMIT_BG_LOG" 2>&1 &
+    ( _run_owned_commit "$$" ) >"$COMMIT_BG_LOG" 2>&1 &
     COMMIT_BG_PID=$!
     print -P "%F{blue}[GIT]%f Commit generation launched in background (PID $COMMIT_BG_PID); proceeding without blocking."
 }
 
-# On exit, never abandon an in-flight background commit — the staged work would
-# be lost. Blocks until stagecoach finishes (or the retry loop falls back to a
-# plain git commit). A FORCED shutdown (second Ctrl+C) normally never reaches
-# this trap: handle_sigint does the cleanup itself and SIGKILLs the shell,
-# because `exit` cannot break out of a trap that is already running (see the
-# comment there). The background commit is then left orphaned and lands on its
-# own if it can. (exec does NOT trigger EXIT, so await_inflight_commit is also
-# called explicitly before every exec "$0".)
+_run_owned_commit() {
+    trap - EXIT HUP TERM
+    zmodload zsh/system || return 1
+    local owner=$1 worker=$sysparams[pid] ready="$COMMIT_BG_LOG.ready" i
+    "$PRD_SV" watch-commit "$owner" "$worker" "$ready" &
+    local watcher=$!
+    # Fail closed if the watchdog can't start. It must be watching before any
+    # command is allowed to touch Git, even if the parent dies during launch.
+    for i in {1..100}; do
+        [[ -f "$ready" ]] && break
+        kill -0 "$watcher" 2>/dev/null || break
+        sleep 0.05
+    done
+    if [[ ! -f "$ready" ]]; then
+        print -u2 -- '[GIT] Commit cancelled: ownership watchdog did not start.'
+        return 1
+    fi
+    export PRD_COMMIT_TAG="$ready"
+    # The first Ctrl+C drains finished work. Forced exits are handled by the
+    # watchdog, which cancels this worker and its tagged commands.
+    SHUTDOWN_REQUESTED=false
+    run_commit_with_retry
+}
+
+# Normal exits drain in-flight work; forced exits leave the index/worktree for
+# review. exec does not trigger EXIT, so re-execs still explicitly await first.
 _exit_await_commit() {
+    _PRD_EXIT_WAITING=true
     _prd_exit_cleanup
     [[ "$FORCE_SHUTDOWN" == "true" ]] && return 0
     await_inflight_commit
 }
+_force_signal_exit() {
+    FORCE_SHUTDOWN=true
+    # zsh ignores exit while already executing EXIT (e.g. closing the tmux
+    # pane while waiting for stagecoach). The watchdog handles SIGKILL too.
+    [[ "$_PRD_EXIT_WAITING" == true ]] && kill -9 $$
+    exit "$1"
+}
 trap _exit_await_commit EXIT
-# If the user closes the pipeline's own tmux pane, the EXIT trap never fires
-# (SIGHUP kills the shell) — clean the panes up on the way out instead.
-trap 'prd_pane_cleanup_all; exit 129' HUP
+trap '_force_signal_exit 129' HUP
+trap '_force_signal_exit 143' TERM
 
 # Protects tasks.json and the plan directory from AI "cleanup"
 smart_commit() {
@@ -10384,6 +10420,10 @@ if [[ "$DRY_RECONCILE" == "true" ]]; then
     print -P "%F{cyan}[RECONCILE]%f (Implementing/Ready/Researching behind the cursor are the gaps; Planned is normal not-yet-started work.)"
     exit 0
 fi
+
+# Before any item dispatch can persist status or stage unrelated local changes,
+# require the operator to review work left behind by an interrupted commit.
+_check_uncommitted_completions || exit 1
 
 # Outer loop: Always iterate through phases
 if [[ "$SKIP_EXECUTION_LOOP" == "true" ]]; then

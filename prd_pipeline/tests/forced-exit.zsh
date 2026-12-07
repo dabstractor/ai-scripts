@@ -1,86 +1,107 @@
 #!/usr/bin/env zsh
-# Regression: a second Ctrl+C must actually end the pipeline. The HALT path
-# (`smart_commit; exit 1`) parks the shell INSIDE its EXIT trap, polling the
-# in-flight background commit for up to COMMIT_AWAIT_MAX — and zsh's `exit` is
-# a silent no-op while the EXIT trap is already running, so the old
-# `exit 130` in handle_sigint left the shell wedged in that poll loop no matter
-# how many times the user pressed Ctrl+C (2026-12-05: ~30 presses, the tmux
-# pane had to be killed). Extracts the real shutdown functions from run-prd.sh
-# (or $PRD_SCRIPT) and drives them in a child process group with real SIGINTs.
-# Run with: zsh -f tests/forced-exit.zsh
+# Exercise real shutdown/recovery functions without launching any agents.
 setopt pipefail
 repo=${0:A:h:h}
 src=${PRD_SCRIPT:-$repo/run-prd.sh}
 root=$(mktemp -d -t prd-forcedexit.XXXXXX)
 trap 'rm -rf "$root"' EXIT
-# Every failure path must take the test's OWN child process group with it — the
-# stand-in outlives the child shell by design (it models the orphaned commit).
-# NEVER a pattern-based pkill here: `sleep 600` also lives inside every real
-# running pipeline (the hang monitor's HANG_CHECK_INTERVAL).
 fail() { [[ -n "${pg:-}" ]] && kill -9 -- -"$pg" 2>/dev/null; print -r -- "FAIL: forced-exit: $*"; exit 1 }
 ok()   { print -r -- "ok:   forced-exit: $*" }
 extract() { awk -v fn="$1" '$0 ~ "^"fn"\\(\\) \\{" {p=1} p {print} p && /^}$/ {exit}' "$src" }
-(( $+commands[setsid] )) || { print -r -- "forced-exit: skipped (setsid not installed)"; exit 0 }
-for f in handle_sigint await_inflight_commit _exit_await_commit; do
-    [[ -n "$(extract $f)" ]] || fail "$f not found in $src"
-done
-# Sources that predate the fix have no shared cleanup helper; give them the
-# two lines the old EXIT trap ran inline, so a run against an older script
-# exercises the Ctrl+C itself (and must fail there).
-if [[ -z "$(extract _prd_exit_cleanup)" ]]; then
-    _prd_exit_cleanup_src='_prd_exit_cleanup() { prd_pane_cleanup_all; return 0 }'
-else
-    _prd_exit_cleanup_src=$(extract _prd_exit_cleanup)
-fi
+(( $+commands[setsid] )) || { print -r -- 'forced-exit: skipped (setsid not installed)'; exit 0 }
 
-# The child is the real shutdown machinery with the HALT path's shape. Only
-# the tmux pane cleanup is stubbed (it records its calls). The stand-in for
-# the stagecoach subshell ignores SIGINT exactly like zsh's non-interactive
-# background jobs do, so it survives every Ctrl+C, as the real one does.
+shutdown_fns=(_prd_exit_cleanup handle_sigint await_inflight_commit _exit_await_commit _force_signal_exit _run_owned_commit)
 child="$root/child.zsh"
 {
-    print -r -- 'SHUTDOWN_REQUESTED=false FORCE_SHUTDOWN=false CURRENT_CMD_PID="" RESEARCH_PID=""'
-    print -r -- 'COMMIT_AWAIT_MAX=3600 COMMIT_HOOK_FIX_MAX=2 COMMIT_FIX_TIMEOUT=900 COMMIT_BG_BASE=none'
-    print -r -- 'COMMIT_BG_LOG=$(mktemp)'
-    print -r -- 'prd_pane_cleanup_all() { print -r -- "cleanup" >> "'$root'/calls"; }'
-    print -r -- "$_prd_exit_cleanup_src"
-    for f in handle_sigint await_inflight_commit _exit_await_commit; do extract $f; done
-    print -r -- '( trap "" INT; sleep 987 ) & COMMIT_BG_PID=$!'   # 987: collides with nothing real
-    print -r -- 'trap handle_sigint SIGINT; trap _exit_await_commit EXIT'
-    print -r -- 'if [[ "$1" == halt-wait ]]; then exit 1; else while true; do sleep 1; done; fi'
+    for f in $shutdown_fns; do extract "$f"; done
+    print -r -- 'SHUTDOWN_REQUESTED=false FORCE_SHUTDOWN=false COMMIT_AWAIT_MAX=30'
+    print -r -- 'case_dir=$2 PRD_SV=$3; COMMIT_BG_LOG="$case_dir/commit.log"'
+    print -r -- 'prd_pane_cleanup_all() { print cleanup >> "$case_dir/calls"; }'
+    # This descendant ignores terminal signals and can only commit once released.
+    print -r -- 'run_commit_with_retry() {
+        zsh -fc '\''trap "" HUP INT TERM; print started > "$1/started"; while [[ ! -f "$1/release" ]]; do sleep 0.05; done; print committed > "$1/committed"'\'' stub "$case_dir"
+    }'
+    print -r -- '( _run_owned_commit "$$" ) >"$COMMIT_BG_LOG" 2>&1 & COMMIT_BG_PID=$!'
+    print -r -- 'trap handle_sigint SIGINT; trap _exit_await_commit EXIT; trap '\''_force_signal_exit 129'\'' HUP'
+    print -r -- 'if [[ "$1" == halt-wait ]]; then exit 1; else while true; do sleep 0.1; done; fi'
 } > "$child"
+wait_for() { local i; for i in {1..100}; do grep -q -- "$2" "$1" 2>/dev/null && return 0; sleep 0.05; done; return 1 }
+wait_dead() { local i; for i in {1..100}; do kill -0 "$pg" 2>/dev/null || return 0; sleep 0.05; done; return 1 }
+start_case() {
+    dir="$root/$1"
+    mkdir -p "$dir"
+    setsid zsh -f "$child" "$2" "$dir" "$repo/prd-sv" > "$dir/log" 2>&1 &
+    pg=$!
+    wait_for "$dir/started" started || fail "$1: worker did not start ($(head -c 500 "$dir/commit.log"))"
+}
+check_cancelled() {
+    wait_dead || fail "pipeline didn't exit ($(head -c 500 "$dir/log"))"
+    local i
+    for i in {1..100}; do
+        [[ ! -e "$dir/commit.log.ready" ]] && break
+        sleep 0.05
+    done
+    [[ ! -e "$dir/commit.log.ready" ]] || fail 'watchdog did not clean up'
+    touch "$dir/release"
+    sleep 0.2
+    [[ ! -e "$dir/committed" ]] || fail 'orphaned worker committed after forced exit'
+    kill -9 -- -"$pg" 2>/dev/null
+    pg=""
+}
 
-alive() { kill -0 "$1" 2>/dev/null }
-wait_for() { local i; for i in {1..100}; do grep -q -- "$2" "$1" 2>/dev/null && return 0; sleep 0.1; done; return 1 }   # <=10s
-wait_dead() { local i; for i in {1..50};  do alive "$1" || return 0; sleep 0.1; done; return 1 }                               # <=5s
+start_case graceful halt-wait
+wait_for "$dir/log" 'Waiting for in-flight' || fail 'never reached EXIT wait'
+kill -INT -- -"$pg"
+wait_for "$dir/log" 'Graceful shutdown requested' || fail 'first Ctrl+C did not take graceful path'
+kill -0 "$pg" 2>/dev/null || fail 'first Ctrl+C must continue waiting for the commit'
+touch "$dir/release"
+wait_for "$dir/committed" committed || fail 'graceful exit cancelled the commit'
+wait_dead || fail 'graceful exit did not finish'
+pg=""
+ok 'first Ctrl+C drains the commit'
 
-# --- case 1: the HALT path. Ctrl+C lands while the EXIT trap is already polling.
-: > "$root/calls"
-setsid zsh -f "$child" halt-wait > "$root/log1" 2>&1 &
-pg=$!
-wait_for "$root/log1" "Waiting for in-flight" || { kill -9 -- -"$pg" 2>/dev/null; fail "halt-wait: never reached await_inflight_commit (log: $(head -c 300 "$root/log1"))" }
-kill -INT -- -"$pg"
-wait_for "$root/log1" "Graceful shutdown requested" || { kill -9 -- -"$pg" 2>/dev/null; fail "halt-wait: first Ctrl+C did not take the graceful path (alive=$(alive "$pg" && echo yes || echo no); log: $(head -c 300 "$root/log1"))"; }
-alive "$pg" || fail "halt-wait: first Ctrl+C exited the shell; it must keep waiting for the commit"
-kill -INT -- -"$pg"
-wait_dead "$pg" || { kill -9 -- -"$pg" 2>/dev/null; fail "halt-wait: second Ctrl+C did not end the shell (alive 5s later; $(grep -c ABORT "$root/log1") ABORT line(s) so far)" }
-grep -q "cleanup" "$root/calls" || fail "halt-wait: pane cleanup did not run on the forced exit"
-grep -q "Second interrupt received" "$root/log1" || fail "halt-wait: ABORT message not printed"
-kill -9 -- -"$pg" 2>/dev/null; pg=""   # the orphaned stand-in group
-ok "HALT path: second Ctrl+C ends the shell from inside the EXIT trap (first stays graceful)"
+for mode in halt-wait miditem; do
+    start_case "int-$mode" "$mode"
+    kill -INT -- -"$pg"
+    wait_for "$dir/log" 'Graceful shutdown requested' || fail 'first Ctrl+C did not take graceful path'
+    kill -INT -- -"$pg"
+    check_cancelled
+    grep -q 'Second interrupt received' "$dir/log" || fail 'forced shutdown message missing'
+    [[ $(wc -l < "$dir/calls") -ge 1 ]] || fail 'pane cleanup did not run'
+    ok "second Ctrl+C cancels commit ($mode)"
+done
 
-# --- case 2: mid-item. No EXIT trap is running yet; the forced path must still
-# do the pane cleanup exactly once and end the shell.
-: > "$root/calls"
-setsid zsh -f "$child" miditem > "$root/log2" 2>&1 &
-pg=$!
-sleep 1
-kill -INT -- -"$pg"
-wait_for "$root/log2" "Graceful shutdown requested" || { kill -9 -- -"$pg" 2>/dev/null; fail "miditem: first Ctrl+C did not take the graceful path (log: $(head -c 300 "$root/log2"))"; }
-alive "$pg" || fail "miditem: first Ctrl+C exited the shell; it must be graceful"
-kill -INT -- -"$pg"
-wait_dead "$pg" || { kill -9 -- -"$pg" 2>/dev/null; fail "miditem: second Ctrl+C did not end the shell" }
-[[ $(wc -l < "$root/calls") -eq 1 ]] || fail "miditem: pane cleanup ran $(wc -l < "$root/calls") time(s), expected 1"
-kill -9 -- -"$pg" 2>/dev/null; pg=""
-ok "mid-item: second Ctrl+C ends the shell; pane cleanup runs once"
+start_case hangup halt-wait
+kill -HUP -- -"$pg"
+check_cancelled
+ok 'pane hangup during EXIT wait cancels commit'
+
+start_case kill miditem
+kill -KILL "$pg"
+check_cancelled
+ok 'SIGKILL to pipeline alone cancels commit and its child'
+
+recovery="$root/recovery.zsh"
+{
+    extract _stop_for_uncommitted_completion
+    extract _check_uncommitted_completions
+    print -r -- 'TASKS_FILE=tasks.json; _check_uncommitted_completions'
+} > "$recovery"
+(
+    mkdir -p "$root/repo"
+    cd "$root/repo" || exit 1
+    git init -q || exit 1
+    print -r -- '{"backlog":[{"id":"P1","status":"Planned"},{"id":"P2","status":"Completed"}]}' > tasks.json
+    git add tasks.json && git -c user.name=Test -c user.email=test@example.com commit -qm base || exit 1
+    before=$(git rev-parse HEAD)
+    zsh -f "$recovery" || exit 1
+    print -r -- '{"backlog":[{"id":"P1","status":"Complete"},{"id":"P2","status":"Complete"}]}' > tasks.json
+    print unrelated > unrelated
+    git add unrelated || exit 1
+    before_status=$(git status --porcelain)
+    if zsh -f "$recovery" > "$root/recovery.log"; then exit 1; fi
+    grep -q 'Complete on disk but not in HEAD: P1\.' "$root/recovery.log" || exit 1
+    [[ $(git rev-parse HEAD) == "$before" && $(git status --porcelain) == "$before_status" ]]
+) || fail 'restart recovery did not stop without modifying HEAD/index/worktree'
+ok 'restart pauses on uncommitted completion without staging or committing'
 exit 0

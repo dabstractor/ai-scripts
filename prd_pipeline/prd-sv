@@ -42,6 +42,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import signal
 import subprocess
 import sys
@@ -504,10 +505,10 @@ def cmd_ask(a):
 
 
 # --------------------------------------------------------------- processes --
-def tagged_pids(tag):
+def tagged_pids(tag, var=TAG_VAR):
     if not tag:
         return []
-    needle = ("%s=%s" % (TAG_VAR, tag)).encode()
+    needle = ("%s=%s" % (var, tag)).encode()
     out = []
     for p in os.listdir("/proc"):
         if not p.isdigit():
@@ -520,6 +521,47 @@ def tagged_pids(tag):
         if needle in env.split(b"\0"):
             out.append(int(p))
     return out
+
+
+def cmd_watch_commit(a):
+    # Unlike a shell trap, pidfds also notice SIGKILL and cannot confuse PID
+    # reuse with the pipeline still being alive. Don't release the worker
+    # until both identities are pinned and the parent relationship is verified.
+    for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, signal.SIG_IGN)
+    try:
+        owner_fd = os.pidfd_open(a.owner)
+        worker_fd = os.pidfd_open(a.worker)
+        send = signal.pidfd_send_signal
+    except (AttributeError, OSError) as e:
+        die("could not watch commit ownership: %s" % e)
+    worker = proc_info(a.worker)
+    if os.getppid() != a.worker or not worker or worker["ppid"] != a.owner:
+        die("pipeline exited before commit worker startup")
+    poll = select.poll()
+    for fd in (owner_fd, worker_fd):
+        poll.register(fd, select.POLLIN)
+    if poll.poll(0):
+        die("pipeline exited before commit worker startup")
+    with open(a.ready, "x"):
+        pass
+    poll.poll()
+    try:
+        send(worker_fd, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    # Git/stagecoach/hooks (and hook-fix agents) can outlive the shell or move
+    # to another process group. Reap only this worker's tagged descendants.
+    for _ in range(3):
+        pids = tagged_pids(a.ready, "PRD_COMMIT_TAG")
+        if not pids:
+            break
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    os.unlink(a.ready)
 
 
 def proc_info(pid):
@@ -776,6 +818,11 @@ def main():
     p.add_argument("--nudge", action="store_true")
     p.add_argument("--grace", type=float, default=5.0)
     p.set_defaults(fn=cmd_reap)
+    p = sub.add_parser("watch-commit", help="internal: bind a commit worker to its pipeline")
+    p.add_argument("owner", type=int)
+    p.add_argument("worker", type=int)
+    p.add_argument("ready")
+    p.set_defaults(fn=cmd_watch_commit)
     p = sub.add_parser("caps")
     p.set_defaults(fn=cmd_caps)
     a = ap.parse_args()
