@@ -217,7 +217,7 @@ PROJECT CHECKS  (run by the ORCHESTRATOR after each agent exits; see the manual)
                          for THIS run (opt-in; the default policy defers nothing
                          beyond the file's own stage=final checks)
   CHECK_SHELL=          shell for check commands (default bash if present, else sh)
-  PREFLIGHT=true        quick preflight of every fresh PRP, inside the background research phase
+  PREFLIGHT=true        best-effort check after background research; never gates implementation
                          (cited files exist, requirements covered, acceptance
                          checks can fail); defects go back to research
        PREFLIGHT_FIX_MAX=2   correction rounds    PREFLIGHT_TIMEOUT=600  watchdog
@@ -904,8 +904,8 @@ for _prd_num in CHECK_TIMEOUT CHECK_RETRY_MAX CHECK_KILL_AFTER CHECK_FIX_MAX; do
     fi
 done
 unset _prd_num _prd_val
-# Plan preflight: a lightweight check of every fresh PRP right after research, inside
-# the background research chain only (HARD RULE: after research or not at all)
+# Plan preflight: a speculative check after background research only.
+# Neither implementation nor further research waits for it.
 # (cited files exist, the approach covers the requirements, acceptance checks
 # can fail). Defects go back to research for up to PREFLIGHT_FIX_MAX rounds.
 PREFLIGHT="${PREFLIGHT:-true}"
@@ -1165,16 +1165,34 @@ for owner, dep in find_dangling(data, "?"):
 CANONPYEOF
 }
 
+# tsk updates rewrite the whole file. Publishing Ready immediately after
+# research can race the foreground restore and erase a sibling's Complete.
+# Serialize just these tasks.json transactions, never agents or preflight.
+PRD_RESEARCH_TMP=""
+PRD_PREFLIGHT_DIR=""
+_prd_tasks_transaction() {
+    if [[ -z "$PRD_RESEARCH_TMP" ]]; then
+        "$@"
+        return $?
+    fi
+    local lockfd
+    zsystem flock -f lockfd "$PRD_RESEARCH_TMP/tasks.lock" || return 1
+    { "$@" } always { zsystem flock -u "$lockfd" }
+}
+
 # Research bookkeeping must never DOWNGRADE an item the main path already
 # finished. The supervisor runs in parallel and may reach its `tsk update ...`
 # minutes after the main path completed the parent — whose Complete cascades
 # down to this very item. Same clobber as restore_tasks_json step 4, other side.
 # Usage: tsk_update_if_pending <id> <status>
 tsk_update_if_pending() {
+    _prd_tasks_transaction _tsk_update_if_pending "$@"
+}
+_tsk_update_if_pending() {
     local st
     st=$(jq -r --arg i "$1" '[.. | objects | select(.id? == $i) | .status][0] // ""' "$TASKS_FILE" 2>/dev/null)
     case "$st" in
-        Complete|Failed) return 0 ;;
+        Implementing|Complete|Completed|Failed) return 0 ;;
     esac
     tsk -f "$TASKS_FILE" update "$1" "$2"
 }
@@ -1186,6 +1204,9 @@ tsk_update_if_pending() {
 # Always restores "Researching"/"Ready" for items the background research
 # supervisor is actively working on (see RESEARCH_DIRNAMES plan).
 restore_tasks_json() {
+    _prd_tasks_transaction _restore_tasks_json "$@"
+}
+_restore_tasks_json() {
     local status_for_current="${1:-$CURRENT_PROCESSING_STATUS}"
 
     # Step 0: Snapshot legitimate supervisor status writes BEFORE reverting.
@@ -3059,14 +3080,17 @@ _stop_for_uncommitted_completion() {
 }
 
 _check_uncommitted_completions() {
-    local tasks_file=${1:-$TASKS_FILE} head_json pending
-    head_json=$(git show "HEAD:$tasks_file" 2>/dev/null) || head_json='null'
-    pending=$(jq -r --argjson head "$head_json" '
+    local tasks_file=${1:-$TASKS_FILE} pending
+    # The HEAD blob must reach jq as a stream, never as an argv string: Linux
+    # caps a single argument at 128 KiB (MAX_ARG_STRLEN) and tasks.json
+    # routinely outgrows that, which fails the exec with E2BIG ("argument
+    # list too long: jq") before jq even runs. -s slurps [head, working].
+    pending=$(jq -r -s '
         def done: .status == "Complete" or .status == "Completed";
-        ($head | [.. | objects | select(.id? and done) | .id]) as $committed
-        | [.. | objects | select(.id? and done) | .id
+        ((.[0] // null) | [.. | objects | select(.id? and done) | .id]) as $committed
+        | .[1] | [.. | objects | select(.id? and done) | .id
            | select(. as $id | $committed | index($id) | not)] | unique | join(", ")
-    ' "$tasks_file") || return 1
+    ' <(git show "HEAD:$tasks_file" 2>/dev/null || printf 'null') "$tasks_file") || return 1
     [[ -z "$pending" ]] || _stop_for_uncommitted_completion "$pending"
 }
 
@@ -3523,7 +3547,7 @@ fi
 # Wrapper for tsk command to always use the correct tasks file
 # Defined early so auto-resume can use it
 tsk_cmd() {
-    tsk -f "$TASKS_FILE" "$@" < /dev/null
+    _prd_tasks_transaction tsk -f "$TASKS_FILE" "$@" < /dev/null
 }
 
 # Auto-resume logic
@@ -3596,6 +3620,7 @@ CURRENT_CMD_PID=""
 # the forced-shutdown path in handle_sigint. Idempotent.
 _prd_exit_cleanup() {
     prd_pane_cleanup_all   # close agent panes first; nothing watches them anymore
+    [[ -n "$PRD_RESEARCH_TMP" ]] && rm -rf "$PRD_RESEARCH_TMP"
     [[ -n "$PRD_PROTECT_TMP" ]] && rm -rf "$PRD_PROTECT_TMP"
     return 0
 }
@@ -5755,18 +5780,9 @@ run_research_supervisor() {
         local ph=${cp[1]} ms=${cp[2]} tk=${cp[3]} st=${cp[4]}
         local research_sid="prd-research-$(basename "$cdir")"
 
-        # Already has a PRP (e.g. resumed) - nothing to research. If no preflight
-        # has settled on it yet (previous run died, or it was edited after its
-        # stamp), preflight it here, off the critical path, before it becomes the
-        # contract for the next item.
+        # Resumed PRPs are already usable. Even cache checks run off-chain.
         if [[ -f "$cdir/PRP.md" ]]; then
-            if ! prd_preflight_settled "$cdir"; then
-                prd_plan_preflight "$cid" "$cdir" "$(get_item_title $ph $ms $tk $st)" "$(get_item_description $ph $ms $tk $st)" "$research_sid"
-                if [[ $? -eq 130 ]]; then
-                    print -P "%F{yellow}[PARALLEL]%f Preflight interrupted for $cid - leaving it for resume"
-                    return 130
-                fi
-            fi
+            prd_start_preflight "$cid" "$cdir" "$research_sid" $ph $ms $tk $st
             prev_id="$cid"; prev_dirname="$cdir"
             continue
         fi
@@ -5842,18 +5858,10 @@ $issue_feedback
             print -P "%F{red}[PARALLEL]%f Background research FAILED for $cid - no PRP created"
             exit 1
         fi
-        # Plan preflight runs HERE, off the critical path: its correction rounds
-        # resume this item's research session ($research_sid), and the item is
-        # only marked Ready once the plan is settled, so the next item's
-        # contract is the corrected PRP. The main path NEVER prefights: it only
-        # waits for the stamp (prd_preflight_settled) while this supervisor is
-        # alive; if this supervisor dies mid-preflight the item implements as is.
-        prd_plan_preflight "$cid" "$cdir" "$(get_item_title $ph $ms $tk $st)" "$(get_item_description $ph $ms $tk $st)" "$research_sid"
-        if [[ $? -eq 130 ]]; then
-            print -P "%F{yellow}[PARALLEL]%f Preflight interrupted for $cid - leaving in Researching state for resume"
-            return 130
-        fi
+        # Research alone produces Ready. Never serialize the next PRP behind
+        # this item's preflight, even when the next item is already waiting.
         tsk_update_if_pending "$cid" Ready
+        prd_start_preflight "$cid" "$cdir" "$research_sid" $ph $ms $tk $st
         # This item's PRP becomes the contract for the next item in the chain.
         prev_id="$cid"; prev_dirname="$cdir"
     done
@@ -5880,21 +5888,16 @@ start_background_research() {
 
     # Skip if an active supervisor already has this item queued/active (prevents
     # duplicate launches when execute_item races ahead of a still-running chain).
-    # Checked before the PRP test: that chain may still be preflighting this PRP.
     if [[ -n "$RESEARCH_PID" ]] && kill -0 "$RESEARCH_PID" 2>/dev/null && [[ -n "${RESEARCH_DIRNAMES["$id"]}" ]]; then
         print -P "%F{cyan}[PARALLEL]%f $id already queued in background research (PID $RESEARCH_PID), not relaunching"
         return 0
     fi
 
-    # Skip if PRP already exists AND its plan preflight has settled. A PRP whose
-    # stamp is missing or stale still needs the (background) preflight, so the
-    # chain is launched and its first item takes the existing-PRP branch.
-    if [[ -f "$dirname/PRP.md" ]] && prd_preflight_settled "$dirname"; then
+    # No stamp inspection on the implementation path. A resumed plan may
+    # still get a speculative check, but never re-launch one already started.
+    if [[ -f "$dirname/PRP.md" && ( -z "$PRD_PREFLIGHT_DIR" || -d "$PRD_PREFLIGHT_DIR/$id" ) ]]; then
         print -P "%F{yellow}[PARALLEL]%f PRP for $id already exists, skipping background research"
         return 0
-    fi
-    if [[ -f "$dirname/PRP.md" ]]; then
-        print -P "%F{cyan}[PARALLEL]%f PRP for $id exists but its plan preflight has not settled - background research will preflight it"
     fi
 
     # Build the chain and register the plan
@@ -5936,17 +5939,15 @@ wait_for_background_research() {
         return 0
     fi
 
-    print -P "%F{cyan}[PARALLEL]%f Waiting for $id (PID $RESEARCH_PID, max ${max_wait}s)..."
-
     while true; do
-        # 1. PRP exists and the chain's background preflight has settled on it
-        #    (stamp matches) -> success. A PRP whose stamp is missing or stale is
-        #    still being corrected in the chain; keep waiting.
-        if [[ -f "$dirname/PRP.md" ]] && prd_preflight_settled "$dirname"; then
-            print -P "%F{green}[PARALLEL]%f PRP ready for $id (${elapsed}s$([[ "$PREFLIGHT" == "true" ]] && print -r -- ", plan preflighted"))"
+        # A PRP is sufficient. Never check preflight, its stamp or its PID.
+        if [[ -f "$dirname/PRP.md" ]]; then
+            print -P "%F{green}[PARALLEL]%f PRP ready for $id (${elapsed}s)"
             rd_unset "$id"
             return 0
         fi
+
+        (( elapsed == 0 )) && print -P "%F{cyan}[PARALLEL]%f Waiting for $id (PID $RESEARCH_PID, max ${max_wait}s)..."
 
         # 2. Supervisor died before producing this PRP
         if [[ -z "$RESEARCH_PID" ]] || ! kill -0 "$RESEARCH_PID" 2>/dev/null; then
@@ -7623,8 +7624,7 @@ prd_reexec() { _prd_reexec "${PRD_ORIG_ARGS[@]}"; }
 _prd_reexec() {
     [[ -n "$RESEARCH_PID" ]] && kill -TERM "$RESEARCH_PID" 2>/dev/null
     await_inflight_commit
-    prd_pane_cleanup_all
-    [[ -n "$PRD_PROTECT_TMP" ]] && rm -rf "$PRD_PROTECT_TMP"
+    _prd_exit_cleanup
     [[ "$PRP_PIPELINE_RUNNING" == "$$" ]] && unset PRP_PIPELINE_RUNNING
     _prd_restore_agent_specs
     exec "$PRD_SELF" "$@"
@@ -8377,8 +8377,14 @@ _execute_item_attempt() {
 
     print -P "\n%B%F{green}>>> EXECUTING $id%f%b %F{cyan}(current status: $current_status)%f%b"
 
-    # Wait for any background research for this item to complete
-    wait_for_background_research "$id"
+    # Wait only for a missing plan, never for a review. Take an already
+    # finished correction once, before the implementer owns the plan.
+    if [[ "$current_status" != Implementing ]]; then
+        wait_for_background_research "$id"
+        prd_take_preflight_result "$id" "$dirname"
+    else
+        rd_unset "$id"
+    fi
 
     mkdir -p "$dirname/research"
 
@@ -10217,6 +10223,16 @@ trap _exit_await_commit EXIT
 trap '_force_signal_exit 129' HUP
 trap '_force_signal_exit 143' TERM
 
+if [[ "$PARALLEL_RESEARCH" == true ]]; then
+    if zmodload zsh/system && PRD_RESEARCH_TMP=$(mktemp -d -t prd-research.XXXXXX) && : > "$PRD_RESEARCH_TMP/tasks.lock"; then
+        [[ "$PREFLIGHT" == true ]] && PRD_PREFLIGHT_DIR="$PRD_RESEARCH_TMP"
+    else
+        print -u2 -- '[PARALLEL] Cannot safely share tasks.json; using foreground research.'
+        PARALLEL_RESEARCH=false
+        PRD_RESEARCH_TMP=""
+    fi
+fi
+
 # Protects tasks.json and the plan directory from AI "cleanup"
 smart_commit() {
     # Serialize: wait for any prior background stagecoach to finish before we
@@ -11525,7 +11541,7 @@ if [[ "$SINGLE_SESSION" == "false" && -n "$SESSION_DIR" ]]; then
             # this process — exec does NOT fire the EXIT trap, so without this
             # the commit could be orphaned/SIGHUP'd and the staged work lost.
             await_inflight_commit
-            prd_pane_cleanup_all
+            _prd_exit_cleanup
 
             # Re-exec to process the new session. Drop our own nesting marker
             # first: it is exported, exec keeps the environment, and the guard

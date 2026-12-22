@@ -63,7 +63,16 @@ stub_preflight() {
 stub_research() {   # the PRP correction re-prompt: amend the PRP; records the session it was asked to resume
     local sid=""; while (( $# )); do case $1 in --session-id) sid=$2; shift;; esac; shift; done
     print -r -- "$sid" >> "$root/research-sessions.log"
-    print -r -- "corrected" >> "$item/PRP.md"
+    if [[ "$hold_fix" == true ]]; then
+        : > "$root/fixing"
+        local i
+        for i in {1..100}; do
+            [[ -e "$root/release" ]] && break
+            sleep 0.05
+        done
+        [[ -e "$root/release" ]] || : > "$root/timed-out"
+    fi
+    print -r -- "corrected" >> "$dirname/PRP.md"
     print -r -- '{"result":"success"}'
 }
 run_with_retry_stdin() {   # <prompt> <agent> args...   (preflight call)
@@ -208,9 +217,7 @@ assert_eq "$(tail -1 "$root/research-sessions.log")" "prd-research-P1.M1.T1.S1" 
 assert_contains "$OUT" "handled round 1" "preflight: correction round announced, not muted"
 [[ -f "$item/supervisor/preflight-fix-round1.log" ]] && t_ok "preflight: correction round log written" || t_fail "preflight: correction round log missing"
 
-# prd_preflight_settled: the main path's race guard against the chain's
-# in-flight preflight. No stamp or a stale stamp = not settled (still being
-# corrected in the chain); matching stamp, no PRP, or preflight off = settled.
+# prd_preflight_settled is a worker cache check, never a readiness test.
 rm -f "$item/.preflight.sha"
 prd_preflight_settled "$item"; rc=$?
 assert_eq $rc 1 "settled: no stamp -> not settled"
@@ -224,6 +231,71 @@ PREFLIGHT=false; prd_preflight_settled "$item"; rc=$?; PREFLIGHT=true
 assert_eq $rc 0 "settled: preflight off -> settled"
 prd_preflight_settled "$root/no-such-item"; rc=$?
 assert_eq $rc 0 "settled: no PRP -> settled"
+
+# Speculative corrections never edit a live PRP. A completed correction is
+# adopted only at handoff and only if its input has not changed.
+PRD_PREFLIGHT_DIR="$root/scratch"; mkdir "$PRD_PREFLIGHT_DIR"
+get_item_title() { print -r -- Title; }
+get_item_description() { print -r -- Description; }
+PREFLIGHT_VERDICTS=('{"result":"defects","defects":[{"detail":"fix"}]}' '{"result":"ok"}')
+for scenario in timely stale late; do
+    print -r -- "plan $scenario" > "$item/PRP.md"
+    hold_fix=false; [[ "$scenario" == late ]] && hold_fix=true
+    prd_start_preflight "$scenario" "$item" research-session 1 1 1 1 > "$root/worker.log" 2>&1
+    worker=$!
+    if [[ "$scenario" == late ]]; then
+        for i in {1..100}; do
+            [[ -e "$root/fixing" ]] && break
+            sleep 0.05
+        done
+        [[ -e "$root/fixing" ]] || t_fail 'late: fix never started'
+        prd_take_preflight_result "$scenario" "$item"
+        : > "$root/release"
+    fi
+    wait "$worker"
+    assert_eq "$(< "$item/PRP.md")" "plan $scenario" "$scenario: worker left the live plan alone"
+    [[ "$scenario" == stale ]] && print -r -- edited > "$item/PRP.md"
+    prd_take_preflight_result "$scenario" "$item"
+    case $scenario in
+        timely) assert_contains "$(< "$item/PRP.md")" corrected 'timely: completed correction adopted'
+                assert_eq "$(< "$item/.preflight.sha")" "$(prd_prp_sha "$item")" 'timely: stamp matches' ;;
+        stale) assert_eq "$(< "$item/PRP.md")" edited 'stale: newer plan wins' ;;
+        late) assert_eq "$(< "$item/PRP.md")" 'plan late' 'late: no change even on retry'
+              [[ ! -e "$root/timed-out" ]] || t_fail 'handoff waited for a fix' ;;
+    esac
+done
+
+# A stalled review of a resumed PRP must not serialize research of the next
+# item, or hold up a consumer of either PRP while the supervisor is alive.
+eval "$(sed -n '/^run_research_supervisor() {/,/^}/p; /^wait_for_background_research() {/,/^}/p; /^rd_unset() {/p' "$repo/run-prd.sh")"
+typeset -A RESEARCH_DIRNAMES
+CHAIN_IDS=(one two); CHAIN_DIRNAMES=("$item" "$root/two"); CHAIN_COORDS=('1 1 1 1' '1 1 1 2')
+RESEARCH_DIRNAMES["one"]="$item"; RESEARCH_DIRNAMES["two"]="$root/two"
+RESEARCH_PID=stub; RESEARCH_TIMEOUT=0
+kill() { [[ "$1" == -0 && "$2" == stub ]]; }
+get_item_prd_selectors() { print -r -- '[]'; }
+get_scope_name() { print -r -- Subtask; }
+agent_register() { :; }
+tsk() { :; }
+tsk_update_if_pending() { print -r -- "$1 $2" >> "$root/statuses"; }
+run_agent_stdin() { print -r -- '# PRP two' > "$cdir/PRP.md"; }
+prd_plan_preflight() {
+    local i
+    for i in {1..100}; do
+        [[ -e "$root/finish" ]] && return 0
+        sleep 0.05
+    done
+    : > "$root/blocked"
+}
+run_research_supervisor '' ''
+assert_contains "$(< "$root/statuses")" 'two Ready' 'next research proceeds during preflight'
+for id in one two; do
+    wait_for_background_research "$id" || t_fail "$id: a PRP must be sufficient"
+done
+: > "$root/finish"
+wait
+[[ ! -e "$root/blocked" ]] || t_fail 'preflight serialized the research chain'
+assert_eq "${#RESEARCH_DIRNAMES}" 0 'both PRPs consumed without review stamps'
 
 print -r -- ""
 if (( ${#failures} )); then

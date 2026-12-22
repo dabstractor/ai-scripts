@@ -144,7 +144,7 @@ check dependencies \(-> research (the
 .B AGENT
 writes
 .IR item /PRP.md)
-\(-> plan preflight \(-> implement (the
+\(-> implement (the
 .B IMPL_AGENT
 executes the PRP) \(-> the project's declared checks, run by the
 ORCHESTRATOR after the agent has exited (see
@@ -152,12 +152,13 @@ ORCHESTRATOR after the agent has exited (see
 \(-> verify \(-> commit (via
 .BR stagecoach ,
 in the background).
-The plan preflight is a quick, bounded check of a fresh PRP right after
-research: cited files exist, the approach covers the requirements, and
-every acceptance check can fail when the behaviour is wrong. Defects go back
-to the research session for up to
+After background research, a separate preflight worker checks the PRP's
+file references, requirements and acceptance checks. Neither implementation
+nor subsequent research waits for it. Defects go back to the research session
+for up to
 .B PREFLIGHT_FIX_MAX
-corrections; what cannot be corrected is handed to the implementer as context
+corrections on a private copy. Only results already available at handoff for
+the unchanged PRP are used; remaining defects are passed as context
 .RB ( PREFLIGHT=false
 disables the preflight).
 .IP
@@ -1816,10 +1817,9 @@ when present, else
 .TP
 .B PREFLIGHT
 .B false
-disables the plan preflight (every fresh PRP is otherwise checked once, by
-content hash). The preflight runs inside the background research phase, right
-after the research agent writes the PRP and before the item is marked Ready.
-It never runs on the main path: an item that has a PRP implements. Default
+disables best-effort plan preflight after background research. A PRP is
+ready without a preflight stamp. Foreground research goes straight to
+implementation. Default
 .BR true .
 .TP
 .B PREFLIGHT_FIX_MAX

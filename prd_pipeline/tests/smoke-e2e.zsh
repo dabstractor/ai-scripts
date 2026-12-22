@@ -1,7 +1,7 @@
 #!/usr/bin/env zsh
 # End-to-end smoke test of run-prd.sh's project checks with stub agents.
 #
-# Runs the REAL pipeline (breakdown -> research -> preflight -> implementation
+# Runs the REAL pipeline (breakdown -> research -> implementation
 # -> orchestrator-owned checks -> commit -> final gate -> validation) in a
 # temporary git repo whose "agents" are shell functions injected through a fake
 # HOME (~/.config/zsh/functions.zsh is sourced by the script). Needs tsk, mdsel,
@@ -57,8 +57,19 @@ stub_preflight() {
     _stub_probe stub_preflight && return 0
     local text; text=$(cat 2>/dev/null)
     local vf=$(print -r -- "$text" | sed -n 's/^Write your verdict as JSON to exactly this file: //p')
-    [[ -n "$vf" ]] && print -r -- '{"result":"ok"}' > "$vf"
     print -r -- "preflight" >> "$SMOKE_LOG"
+    if [[ "$STUB_IMPL_MODE" == broken ]]; then
+        # Hold the verdict until S2 actually starts. Bound the old deadlock so
+        # a regression fails the test rather than hanging the suite.
+        local n
+        for n in {1..300}; do
+            grep -q '^impl P1.M1.T1.S2 ' "$SMOKE_LOG" && break
+            sleep 0.05
+        done
+        grep -q '^impl P1.M1.T1.S2 ' "$SMOKE_LOG" || print -r -- 'preflight timed out' >> "$SMOKE_LOG"
+        print -r -- 'preflight released' >> "$SMOKE_LOG"
+    fi
+    [[ -n "$vf" ]] && print -r -- '{"result":"ok"}' > "$vf"
     print -r -- '{"result":"ok"}'
 }
 stub_impl() {
@@ -83,6 +94,13 @@ stub_impl() {
     fi
     case $item in
         *S1) print -r -- feature > src/app.txt
+             if [[ "$STUB_IMPL_MODE" == broken ]]; then
+                 local n
+                 for n in {1..100}; do
+                     grep -qx preflight "$SMOKE_LOG" && break
+                     sleep 0.05
+                 done
+             fi
              [[ "$STUB_IMPL_MODE" == issue-confirm ]] && { print -r -- '{"result":"issue","message":"the typecheck is still running in the background (bg_run); I cannot wait for it in this session"}'; return 0; } ;;
         *S2) if [[ "$STUB_IMPL_MODE" == broken || "$STUB_IMPL_MODE" == blocked ]]; then print -r -- BEAT > src/b.txt; else print -r -- beta > src/b.txt; fi ;;
     esac
@@ -139,7 +157,7 @@ run_pipeline() {   # <mode> → runs the real script in the current project; log
     HOME="$root/home" STUB_IMPL_MODE="$mode" \
     AGENT=stub_cleanup RESEARCH_AGENT=stub_research BREAKDOWN_AGENT=stub_breakdown IMPL_AGENT=stub_impl VALIDATION_AGENT=stub_val \
     BUG_FINDER_AGENT=stub_val CLASSIFIER_AGENT=stub_val SUPERVISOR_AGENT=stub_supervisor SUPERVISOR_SUMMARY_AGENT=stub_val \
-    PREFLIGHT_AGENT=stub_preflight PLAN_DIR="$SESSION" PARALLEL_RESEARCH=true \
+    PREFLIGHT=true PREFLIGHT_AGENT=stub_preflight PLAN_DIR="$SESSION" PARALLEL_RESEARCH=true \
     zsh -f "$repo/run-prd.sh" --skip-bug-finding --no-tmux-panes "${@:2}" > "$root/log/$mode.log" 2>&1
 }
 
@@ -157,18 +175,13 @@ grep -qx 'research P1M1T1S2' "$SMOKE_LOG" || fail 'parallel research did not use
 grep -qx cleanup "$SMOKE_LOG" || fail 'cleanup did not use AGENT'
 ok "RESEARCH_AGENT handles foreground and parallel PRPs; AGENT handles cleanup"
 
-# HARD RULE: the plan preflight runs AFTER RESEARCH, inside the background
-# research chain (while the previous item is being implemented), or NOT AT ALL.
-# S2 is chain-researched: its preflight runs before the item is marked Ready,
-# the main path waits for the stamp ("plan preflighted") and never runs a second
-# one. S1 is main-path-researched: no implementer to overlap with, so it
-# implements immediately - no preflight, ever, on the main path.
-n_ready=$(grep -n 'PRP ready for P1.M1.T1.S2 (.*plan preflighted)' "$root/log/broken.log" | head -1 | cut -d: -f1)
-[[ -n "$n_ready" ]] || fail "background preflight: S2 never reported ready with 'plan preflighted'"
-n_impl=$(grep -n 'AGENT.*impl P1.M1.T1.S2' "$root/log/broken.log" | head -1 | cut -d: -f1)
-[[ -n "$n_impl" ]] || fail "background preflight: no impl launch line for S2"
-(( n_ready < n_impl )) || fail "background preflight: main path reached S2's implementation (line $n_impl) before its preflight settled (line $n_ready)"
-c=$(grep -c 'PREFLIGHT.*P1.M1.T1.S2: the plan looks implementable' "$root/log/broken.log")
+# HARD RULE: S2 starts with a PRP even while its preflight is stalled.
+n_start=$(grep -n '^preflight$' "$SMOKE_LOG" | head -1 | cut -d: -f1)
+n_impl=$(grep -n '^impl P1.M1.T1.S2 ' "$SMOKE_LOG" | head -1 | cut -d: -f1)
+n_end=$(grep -n '^preflight released$' "$SMOKE_LOG" | head -1 | cut -d: -f1)
+(( 0 < n_start && n_start < n_impl && n_impl < n_end )) || fail 'S2 did not start during its preflight'
+grep -q '^preflight timed out' "$SMOKE_LOG" && fail 'preflight held up implementation'
+c=$(grep -cx preflight "$SMOKE_LOG")
 (( c == 1 )) || fail "preflight ran $c times for P1.M1.T1.S2, expected exactly one pass in the background chain"
 c=$(grep -c 'PREFLIGHT.*P1.M1.T1.S1' "$root/log/broken.log")
 (( c == 0 )) || fail "the main path ran a preflight for P1.M1.T1.S1 ($c line(s)) - preflight is after research or not at all"
@@ -177,7 +190,7 @@ n_launch=$(grep -n 'AGENT.*impl P1.M1.T1.S1' "$root/log/broken.log" | head -1 | 
 [[ -n "$n_exec" && -n "$n_launch" ]] || fail "no EXECUTING/impl launch pair for P1.M1.T1.S1"
 c=$(sed -n "${n_exec},${n_launch}p" "$root/log/broken.log" | grep -c 'PREFLIGHT')
 (( c == 0 )) || fail "a [PREFLIGHT] line sits between EXECUTING P1.M1.T1.S1 and its implementation launch"
-ok "plan preflight: once per chain-researched PRP (overlapped with the previous implementer), never on the main path"
+ok "plan preflight: implementation started before the background verdict, never gated by it"
 grep -q 'SUPERVISOR WOKEN' "$SMOKE_LOG" && fail "the supervisor was woken for routine work"
 ok "the failure supervisor was never woken"
 grep -q '^fix P1.M1.T1.S2$' "$SMOKE_LOG" || fail "no fix round for the broken item"

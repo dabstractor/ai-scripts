@@ -391,16 +391,58 @@ prd_prp_sha() {   # <dirname>
     sha256sum "$1/PRP.md" 2>/dev/null | cut -c1-16
 }
 
-# True when nothing more will happen to this PRP in the background preflight:
-# preflight disabled, no PRP, or the stamp matches the PRP's current hash.
-# The research chain runs prd_plan_preflight right after writing a PRP; while
-# its correction rounds are still running the stamp is missing or stale, and
-# the main path must keep waiting rather than race it with a second preflight.
+# Background cache check ONLY. A missing or stale stamp never means not ready.
 prd_preflight_settled() {   # <dirname>
     local d=$1
     [[ "$PREFLIGHT" == "true" && -f "$d/PRP.md" ]] || return 0
     local cur; cur=$(prd_prp_sha "$d")
     [[ -n "$cur" && "$(cat "$d/.preflight.sha" 2>/dev/null)" == "$cur" ]]
+}
+
+# Fork BEFORE any preflight work (including hashing and prompt construction).
+# Never join this job. Corrections must target a private copy: the implementer
+# may take the live PRP at any point, including in the middle of a fix round.
+prd_start_preflight() {   # <id> <dirname> <research-session> <phase> <ms> <task> <subtask>
+    [[ -n "$PRD_PREFLIGHT_DIR" ]] || return 0
+    local id=$1 live=$2 sid=$3 work="$PRD_PREFLIGHT_DIR/$1"
+    shift 3
+    (
+        trap - EXIT TERM
+        local PRD_PROTECT_TMP="" preflight_claim="$work.taken"
+        # One worker per item per run, even if the research chain is rebuilt.
+        mkdir "$work" 2>/dev/null || exit 0
+        [[ ! -e "$preflight_claim" ]] && ! prd_preflight_settled "$live" || exit 0
+        cp "$live/PRP.md" "$work/original" && cp "$work/original" "$work/PRP.md" || exit 0
+        prd_plan_preflight "$id" "$work" "$(get_item_title "$@")" "$(get_item_description "$@")" "$sid"
+        local rc=$?
+        [[ -n "$PRD_PROTECT_TMP" ]] && rm -rf "$PRD_PROTECT_TMP"
+        # Publish only a complete result. No writes to the live item here.
+        if (( rc == 0 )) && [[ -s "$work/PRP.md" && -f "$work/.preflight.sha" && ! -e "$preflight_claim" ]]; then
+            : > "$work/done"
+        fi
+    ) < /dev/null &
+}
+
+# One non-waiting handoff. If the worker missed its deadline, ignore it,
+# including on later attempts. A changed live plan also invalidates the result.
+prd_take_preflight_result() {   # <id> <dirname>
+    [[ -n "$PRD_PREFLIGHT_DIR" ]] || return 0
+    local work="$PRD_PREFLIGHT_DIR/$1" live=$2 f tmp
+    [[ ! -e "$work.taken" ]] || return 0
+    : > "$work.taken" || return 0
+    [[ -f "$work/done" && -f "$live/PRP.md" ]] || return 0
+    cmp -s "$work/original" "$live/PRP.md" || return 0
+    if ! cmp -s "$work/original" "$work/PRP.md"; then
+        # Scratch and the project can be on different filesystems.
+        tmp=$(mktemp "$live/.PRP.XXXXXX") || return 0
+        cp -p "$work/PRP.md" "$tmp" && mv -f "$tmp" "$live/PRP.md" || { rm -f "$tmp"; return 0; }
+    fi
+    mkdir -p "$live/supervisor" || return 0
+    rm -f "$live/supervisor/preflight-defects.md"
+    for f in "$work"/supervisor/preflight-*(N.); do
+        mv -f "$f" "$live/supervisor/"
+    done
+    mv -f "$work/.preflight.sha" "$live/" || return 0
 }
 
 # Lightweight preflight of an implementation plan, run right after research:
@@ -410,9 +452,8 @@ prd_preflight_settled() {   # <dirname>
 # <item>/supervisor/preflight-defects.md and handed to the implementer as
 # context. Never blocks for a missing formal format or missing tests, and an
 # unavailable preflight agent is a warning, not a failure.
-# Runs ONLY inside the background research chain (run_research_supervisor), off
-# the critical path. HARD RULE: after research or not at all. The main path
-# never calls it; nothing here may delay an item that already has a PRP.
+# Runs ONLY in a separate worker after background research, never inline in
+# the research chain or on the main path. Only timely results are used.
 # Returns 0 or 130 (pipeline shutdown).
 # Usage: prd_plan_preflight <id> <dirname> <title> <description> [<research-session>]
 # <research-session> is the session that wrote the PRP and receives the
@@ -432,6 +473,7 @@ prd_plan_preflight() {
     missing=$(_prd_preflight_missing_paths "$dirname/PRP.md")
     print -P "%F{cyan}[PREFLIGHT]%f $id: checking the plan after research (correction rounds available: $PREFLIGHT_FIX_MAX)..."
     while (( round <= PREFLIGHT_FIX_MAX )); do
+        [[ -n "$preflight_claim" && ( -e "$preflight_claim" || ! -d "$dirname" ) ]] && return 0
         rm -f "$vf"
         out=$(mktemp -t prd-preflight.XXXXXX)
         PRD_PANE_LABEL="preflight $id" PRD_PANE_JSON=1 PI_AGENT_TIMEOUT="$PREFLIGHT_TIMEOUT" \
@@ -440,6 +482,10 @@ prd_plan_preflight() {
         if [[ "$SHUTDOWN_REQUESTED" == "true" ]]; then
             rm -f "$out" "$vf"
             return 130
+        fi
+        if [[ -n "$preflight_claim" && ( -e "$preflight_claim" || ! -d "$dirname" ) ]]; then
+            rm -f "$out" "$vf"
+            return 0
         fi
         v=$(jq -r '.result // ""' "$vf" 2>/dev/null)
         if [[ -z "$v" ]]; then
@@ -472,11 +518,11 @@ prd_plan_preflight() {
                 (( round++ ))
                 print -P "%F{yellow}[PREFLIGHT]%f $id: plan defects — sending the PRP back to research for correction (round $round/$PREFLIGHT_FIX_MAX):"
                 print -r -- "$defects" | sed 's/^/    /'
-                fix_prompt="The pipeline's plan preflight found defects in the PRP you wrote at $dirname/PRP.md for $id — $title:
+                fix_prompt="The pipeline's plan preflight found defects in your PRP for $id — $title. Work ONLY on this private review copy: $dirname/PRP.md. Never edit the original plan in the project, even if earlier instructions named it.
 
 $defects
 
-Amend the PRP in place so every defect is resolved: fix paths, add the missing task or an explicit scope note, make each acceptance check able to fail, remove template placeholders. Keep everything else as it is. Do not touch any other file; never modify tasks.json, the PRD, or anything else under plan/ other than this PRP. When the PRP is corrected, reply with {\"result\":\"success\"}."
+Amend the review copy in place so every defect is resolved: fix paths, add the missing task or an explicit scope note, make each acceptance check able to fail, remove template placeholders. Keep everything else as it is. Do not touch any other file; never modify tasks.json, the PRD, or anything else under plan/ other than this PRP. When the PRP is corrected, reply with {\"result\":\"success\"}."
                 # Not muted: the correction round is logged so the operator can
                 # see that research was resumed and what it did.
                 PRD_PANE_LABEL="preflight fix $id" PRD_PANE_SESSION="$sid" run_with_retry $AGENT --session-id "$sid" -p "$fix_prompt" < /dev/null > "$sdir/preflight-fix-round$round.log" 2>&1

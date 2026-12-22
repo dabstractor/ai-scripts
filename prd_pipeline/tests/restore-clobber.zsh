@@ -18,6 +18,14 @@ status() { jq -r --arg i "$1" '[..|objects|select(.id?==$i)|.status][0]//"<missi
 extract() { awk -v fn="$1" '$0 ~ "^"fn"\\(\\) \\{" {p=1} p {print} p && /^}$/ {exit}' "$src" }
 
 [[ -n "$(extract restore_tasks_json)" ]] || fail "restore_tasks_json not found in $src"
+if [[ -n "$(extract _prd_tasks_transaction)" ]]; then
+    eval "$(extract _prd_tasks_transaction)"
+    eval "$(extract _tsk_update_if_pending)"
+    eval "$(extract _restore_tasks_json)"
+    zmodload zsh/system || fail 'zsh/system unavailable'
+    PRD_RESEARCH_TMP=$root
+    : > "$root/tasks.lock"
+fi
 # Sources that predate the guard get the old unguarded write, so a run against
 # an older script exercises step 4 itself (and must fail there).
 if [[ -n "$(extract tsk_update_if_pending)" ]]; then eval "$(extract tsk_update_if_pending)"
@@ -47,6 +55,14 @@ for i in P1.M1.T1.S2 P1.M1.T1.S3 P1.M1.T2; do
     tsk -f "$TASKS_FILE" update "$i" Ready >/dev/null || fail "fixture: tsk update $i"
 done
 
+# A second writer must be unable to enter during either side's read/modify/write.
+# Probe from a different process so the probe cannot reuse our own lock.
+tsk() {
+    if [[ -n "$PRD_RESEARCH_TMP" ]] && ( zsystem flock -t 0 "$root/tasks.lock" ) 2>/dev/null; then
+        print -r -- "$*" >> "$root/unlocked"
+    fi
+    command tsk "$@"
+}
 CURRENT_PROCESSING_ID=P1.M1.T1 CURRENT_PROCESSING_STATUS=Complete restore_tasks_json >/dev/null
 
 [[ "$(status P1.M1.T1)" == Complete ]] || fail "completed item pulled back to $(status P1.M1.T1)"
@@ -60,5 +76,10 @@ tsk_update_if_pending P1.M1.T1.S3 Ready >/dev/null
 tsk_update_if_pending P1.M1.T2.S1 Researching >/dev/null
 [[ "$(status P1.M1.T2.S1)" == Researching ]] || fail "tsk_update_if_pending refused a legitimate write"
 
+command tsk -f "$TASKS_FILE" update P1.M1.T2.S1 Implementing >/dev/null
+tsk_update_if_pending P1.M1.T2.S1 Ready >/dev/null
+[[ "$(status P1.M1.T2.S1)" == Implementing ]] || fail 'late Ready undid Implementing'
+
+[[ ! -f "$root/unlocked" ]] || fail "tasks.json updated without the writer lock: $(< "$root/unlocked")"
 ok "step 4 keeps the Complete cascade; research bookkeeping never downgrades"
 exit 0
